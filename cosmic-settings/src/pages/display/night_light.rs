@@ -24,6 +24,11 @@ const TEMPERATURE_STEP: u32 = 100;
 const DEFAULT_CUSTOM_START: (u8, u8) = (20, 0);
 const DEFAULT_CUSTOM_END: (u8, u8) = (7, 0);
 
+/// Spin button limits for custom schedule times.
+const MAX_HOUR: u8 = 23;
+const MINUTE_STEP: u8 = 5;
+const MAX_MINUTE: u8 = 55;
+
 /// Night light preferences
 #[derive(Clone, Copy, Debug)]
 pub enum NightLight {
@@ -92,56 +97,87 @@ impl State {
             return;
         };
 
-        let result = match message {
-            NightLight::Toggle(enabled) => self.config.set_enabled(helper, enabled),
+        let Some(change) = change_for(&self.config, message) else {
+            return;
+        };
 
-            NightLight::Temperature(temperature) => self.config.set_temperature(
-                helper,
-                temperature.clamp(NIGHT_LIGHT_MIN_TEMPERATURE, NIGHT_LIGHT_MAX_TEMPERATURE),
-            ),
-
-            NightLight::Schedule(position) => {
-                let schedule = match position {
-                    0 => NightLightSchedule::SunsetToSunrise,
-                    1 => match self.config.schedule {
-                        custom @ NightLightSchedule::Custom { .. } => custom,
-                        _ => NightLightSchedule::Custom {
-                            start: DEFAULT_CUSTOM_START,
-                            end: DEFAULT_CUSTOM_END,
-                        },
-                    },
-                    _ => NightLightSchedule::AlwaysOn,
-                };
-
-                self.config.set_schedule(helper, schedule)
-            }
-
-            NightLight::StartHour(_)
-            | NightLight::StartMinute(_)
-            | NightLight::EndHour(_)
-            | NightLight::EndMinute(_) => {
-                let NightLightSchedule::Custom { mut start, mut end } = self.config.schedule
-                else {
-                    return;
-                };
-
-                match message {
-                    NightLight::StartHour(hour) => start.0 = hour.min(23),
-                    NightLight::StartMinute(minute) => start.1 = minute.min(59),
-                    NightLight::EndHour(hour) => end.0 = hour.min(23),
-                    NightLight::EndMinute(minute) => end.1 = minute.min(59),
-                    _ => unreachable!(),
-                }
-
-                self.config
-                    .set_schedule(helper, NightLightSchedule::Custom { start, end })
-            }
+        let result = match change {
+            Change::Enabled(enabled) => self.config.set_enabled(helper, enabled),
+            Change::Temperature(temperature) => self.config.set_temperature(helper, temperature),
+            Change::Schedule(schedule) => self.config.set_schedule(helper, schedule),
         };
 
         if let Err(err) = result {
             tracing::error!(?err, "failed to write night light config");
         }
     }
+}
+
+/// A config value to write in response to a [`NightLight`] message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Enabled(bool),
+    Temperature(u32),
+    Schedule(NightLightSchedule),
+}
+
+/// Works out what a message changes in `config`, without writing anything.
+///
+/// Returns `None` when the message does not apply, such as a custom time
+/// change while the schedule is not custom.
+fn change_for(config: &NightLightConfig, message: NightLight) -> Option<Change> {
+    Some(match message {
+        NightLight::Toggle(enabled) => Change::Enabled(enabled),
+
+        NightLight::Temperature(temperature) => Change::Temperature(snap_temperature(temperature)),
+
+        NightLight::Schedule(position) => Change::Schedule(match position {
+            0 => NightLightSchedule::SunsetToSunrise,
+            1 => match config.schedule {
+                custom @ NightLightSchedule::Custom { .. } => custom,
+                _ => NightLightSchedule::Custom {
+                    start: DEFAULT_CUSTOM_START,
+                    end: DEFAULT_CUSTOM_END,
+                },
+            },
+            _ => NightLightSchedule::AlwaysOn,
+        }),
+
+        NightLight::StartHour(_)
+        | NightLight::StartMinute(_)
+        | NightLight::EndHour(_)
+        | NightLight::EndMinute(_) => {
+            let NightLightSchedule::Custom { mut start, mut end } = config.schedule else {
+                return None;
+            };
+
+            match message {
+                NightLight::StartHour(hour) => start.0 = clamp_hour(hour),
+                NightLight::StartMinute(minute) => start.1 = snap_minute(minute),
+                NightLight::EndHour(hour) => end.0 = clamp_hour(hour),
+                NightLight::EndMinute(minute) => end.1 = snap_minute(minute),
+                _ => unreachable!(),
+            }
+
+            Change::Schedule(NightLightSchedule::Custom { start, end })
+        }
+    })
+}
+
+/// Clamps a temperature to the supported range and rounds it to the slider step.
+fn snap_temperature(temperature: u32) -> u32 {
+    let rounded =
+        temperature.saturating_add(TEMPERATURE_STEP / 2) / TEMPERATURE_STEP * TEMPERATURE_STEP;
+    rounded.clamp(NIGHT_LIGHT_MIN_TEMPERATURE, NIGHT_LIGHT_MAX_TEMPERATURE)
+}
+
+fn clamp_hour(hour: u8) -> u8 {
+    hour.min(MAX_HOUR)
+}
+
+/// Clamps a minute to the spin button range and rounds it down to its step.
+fn snap_minute(minute: u8) -> u8 {
+    minute.min(MAX_MINUTE) / MINUTE_STEP * MINUTE_STEP
 }
 
 /// Position of a schedule in the schedule dropdown.
@@ -169,7 +205,7 @@ fn time_control<'a>(
         hour,
         1,
         0,
-        23,
+        MAX_HOUR,
         move |v| Message::NightLight(on_hour(v)),
     );
 
@@ -177,9 +213,9 @@ fn time_control<'a>(
         format!("{minute:02}"),
         fl!("time-minute"),
         minute,
-        5,
+        MINUTE_STEP,
         0,
-        59,
+        MAX_MINUTE,
         move |v| Message::NightLight(on_minute(v)),
     );
 
@@ -250,7 +286,11 @@ pub fn section() -> Section<crate::pages::Message> {
                         ),
                     ));
 
-                if let NightLightSchedule::Custom { start: from, end: to } = config.schedule {
+                if let NightLightSchedule::Custom {
+                    start: from,
+                    end: to,
+                } = config.schedule
+                {
                     list = list
                         .add(settings::item(
                             &*descriptions[start],
@@ -266,4 +306,176 @@ pub fn section() -> Section<crate::pages::Message> {
             list.apply(Element::from)
                 .map(crate::pages::Message::Displays)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(schedule: NightLightSchedule) -> NightLightConfig {
+        NightLightConfig {
+            schedule,
+            ..NightLightConfig::default()
+        }
+    }
+
+    fn custom(start: (u8, u8), end: (u8, u8)) -> NightLightSchedule {
+        NightLightSchedule::Custom { start, end }
+    }
+
+    #[test]
+    fn toggle_sets_enabled() {
+        let config = NightLightConfig::default();
+        assert_eq!(
+            change_for(&config, NightLight::Toggle(true)),
+            Some(Change::Enabled(true))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::Toggle(false)),
+            Some(Change::Enabled(false))
+        );
+    }
+
+    #[test]
+    fn temperature_is_clamped() {
+        let config = NightLightConfig::default();
+        let temperature = |k| change_for(&config, NightLight::Temperature(k));
+        assert_eq!(temperature(0), Some(Change::Temperature(1000)));
+        assert_eq!(temperature(999), Some(Change::Temperature(1000)));
+        assert_eq!(temperature(6500), Some(Change::Temperature(6500)));
+        assert_eq!(temperature(6600), Some(Change::Temperature(6500)));
+        assert_eq!(temperature(u32::MAX), Some(Change::Temperature(6500)));
+    }
+
+    #[test]
+    fn temperature_snaps_to_step() {
+        assert_eq!(snap_temperature(4000), 4000);
+        assert_eq!(snap_temperature(4049), 4000);
+        assert_eq!(snap_temperature(4050), 4100);
+        assert_eq!(snap_temperature(1001), 1000);
+        assert_eq!(snap_temperature(6499), 6500);
+        for k in (900..=6700).step_by(7) {
+            let snapped = snap_temperature(k);
+            assert_eq!(snapped % TEMPERATURE_STEP, 0, "{k} snapped to {snapped}");
+            assert!((1000..=6500).contains(&snapped));
+        }
+    }
+
+    #[test]
+    fn schedule_positions_select_schedules() {
+        let config = NightLightConfig::default();
+        let schedule = |p| change_for(&config, NightLight::Schedule(p));
+        assert_eq!(
+            schedule(0),
+            Some(Change::Schedule(NightLightSchedule::SunsetToSunrise))
+        );
+        assert_eq!(
+            schedule(2),
+            Some(Change::Schedule(NightLightSchedule::AlwaysOn))
+        );
+        // Out-of-range positions fall back to always on, like before.
+        assert_eq!(
+            schedule(9),
+            Some(Change::Schedule(NightLightSchedule::AlwaysOn))
+        );
+    }
+
+    #[test]
+    fn schedule_position_round_trips() {
+        for schedule in [
+            NightLightSchedule::SunsetToSunrise,
+            custom((20, 0), (7, 0)),
+            NightLightSchedule::AlwaysOn,
+        ] {
+            let position = schedule_position(&schedule);
+            let config = config(schedule);
+            assert_eq!(
+                change_for(&config, NightLight::Schedule(position)),
+                Some(Change::Schedule(schedule))
+            );
+        }
+    }
+
+    #[test]
+    fn switching_to_custom_uses_default_times() {
+        for schedule in [
+            NightLightSchedule::SunsetToSunrise,
+            NightLightSchedule::AlwaysOn,
+        ] {
+            assert_eq!(
+                change_for(&config(schedule), NightLight::Schedule(1)),
+                Some(Change::Schedule(custom((20, 0), (7, 0))))
+            );
+        }
+    }
+
+    #[test]
+    fn switching_to_custom_keeps_saved_times() {
+        let saved = custom((22, 30), (6, 15));
+        assert_eq!(
+            change_for(&config(saved), NightLight::Schedule(1)),
+            Some(Change::Schedule(saved))
+        );
+    }
+
+    #[test]
+    fn custom_time_changes_update_one_field() {
+        let config = config(custom((20, 0), (7, 0)));
+        assert_eq!(
+            change_for(&config, NightLight::StartHour(21)),
+            Some(Change::Schedule(custom((21, 0), (7, 0))))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::StartMinute(45)),
+            Some(Change::Schedule(custom((20, 45), (7, 0))))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::EndHour(6)),
+            Some(Change::Schedule(custom((20, 0), (6, 0))))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::EndMinute(30)),
+            Some(Change::Schedule(custom((20, 0), (7, 30))))
+        );
+    }
+
+    #[test]
+    fn custom_time_limits() {
+        let config = config(custom((20, 0), (7, 0)));
+        assert_eq!(
+            change_for(&config, NightLight::StartHour(24)),
+            Some(Change::Schedule(custom((23, 0), (7, 0))))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::EndHour(u8::MAX)),
+            Some(Change::Schedule(custom((20, 0), (23, 0))))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::StartMinute(59)),
+            Some(Change::Schedule(custom((20, 55), (7, 0))))
+        );
+        assert_eq!(
+            change_for(&config, NightLight::EndMinute(7)),
+            Some(Change::Schedule(custom((20, 0), (7, 5))))
+        );
+        for minute in 0..=u8::MAX {
+            let snapped = snap_minute(minute);
+            assert_eq!(snapped % MINUTE_STEP, 0);
+            assert!(snapped <= MAX_MINUTE);
+        }
+    }
+
+    #[test]
+    fn custom_time_ignored_without_custom_schedule() {
+        for schedule in [
+            NightLightSchedule::SunsetToSunrise,
+            NightLightSchedule::AlwaysOn,
+        ] {
+            let config = config(schedule);
+            assert_eq!(change_for(&config, NightLight::StartHour(1)), None);
+            assert_eq!(change_for(&config, NightLight::StartMinute(5)), None);
+            assert_eq!(change_for(&config, NightLight::EndHour(1)), None);
+            assert_eq!(change_for(&config, NightLight::EndMinute(5)), None);
+        }
+    }
 }
