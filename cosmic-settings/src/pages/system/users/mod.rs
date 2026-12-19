@@ -1,6 +1,7 @@
 // Copyright 2024 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod fingerprint;
 mod getent;
 
 use crate::pages;
@@ -10,16 +11,18 @@ use cosmic::widget::space::horizontal;
 use cosmic::widget::{self, column, icon, list, row, settings, text};
 use cosmic::{Apply, Element};
 use cosmic_settings_page::{self as page, Section, section};
+use fingerprint::{EnrollEvent, EnrollProgress, FailReason, Finger, Fingerprints, RetryReason};
 use image::GenericImageView;
 use pwhash::{bcrypt, md5_crypt, sha256_crypt, sha512_crypt};
 use regex::Regex;
 use slotmap::SlotMap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use url::Url;
 use zbus_polkit::policykit1::CheckAuthorizationFlags;
 
@@ -57,6 +60,69 @@ pub enum EditorField {
 pub enum Dialog {
     AddNewUser(User),
     UpdatePassword(User),
+    Fingerprint,
+}
+
+/// Fingerprint enrollment shown in [`Dialog::Fingerprint`].
+#[derive(Clone, Debug)]
+pub struct Enrollment {
+    /// Fingers that can be enrolled, with their labels for the dropdown.
+    choices: Vec<Finger>,
+    labels: Vec<String>,
+    selected: usize,
+    state: EnrollState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollState {
+    Choosing,
+    Scanning {
+        finger: Finger,
+        passed: u32,
+        total: u32,
+        hint: Option<RetryReason>,
+    },
+    Completed(Finger),
+    Failed(FailReason),
+}
+
+impl EnrollState {
+    /// Apply one enrollment progress report.
+    fn advance(&mut self, progress: EnrollProgress) {
+        match progress {
+            EnrollProgress::Started { total } => {
+                if let EnrollState::Scanning { total: t, .. } = self {
+                    *t = total;
+                }
+            }
+            EnrollProgress::Error(reason) => *self = EnrollState::Failed(reason),
+            EnrollProgress::Event(event) => match (event, &mut *self) {
+                (
+                    EnrollEvent::StagePassed,
+                    EnrollState::Scanning {
+                        passed,
+                        total,
+                        hint,
+                        ..
+                    },
+                ) => {
+                    *passed += 1;
+                    if *total > 0 {
+                        *passed = (*passed).min(*total);
+                    }
+                    *hint = None;
+                }
+                (EnrollEvent::Retry(reason), EnrollState::Scanning { hint, .. }) => {
+                    *hint = Some(reason);
+                }
+                (EnrollEvent::Completed, EnrollState::Scanning { finger, .. }) => {
+                    *self = EnrollState::Completed(*finger);
+                }
+                (EnrollEvent::Failed(reason), _) => *self = EnrollState::Failed(reason),
+                _ => (),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +140,11 @@ pub struct Page {
     fullname_label: String,
     password_hidden: bool,
     password_confirm_hidden: bool,
+    /// The current user's fingerprint reader, if fprintd has one.
+    fingerprints: Option<Fingerprints>,
+    enrollment: Option<Enrollment>,
+    /// Cancels the running enrollment, which then stops and releases the reader.
+    enroll_cancel: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl Default for Page {
@@ -92,6 +163,9 @@ impl Default for Page {
             fullname_label: crate::fl!("full-name"),
             password_hidden: true,
             password_confirm_hidden: true,
+            fingerprints: None,
+            enrollment: None,
+            enroll_cancel: Arc::default(),
         }
     }
 }
@@ -115,6 +189,14 @@ pub enum Message {
     TogglePasswordVisibility,
     TogglePasswordConfirmVisibility,
     SaveNewPassword(User),
+    FingerprintsLoaded(Option<Fingerprints>),
+    FingerprintAdd,
+    FingerprintSelect(usize),
+    FingerprintEnrollStart,
+    FingerprintEnroll(EnrollProgress),
+    FingerprintDialogClose,
+    FingerprintDelete(Finger),
+    FingerprintDeleted(Result<(), FailReason>),
 }
 
 impl From<Message> for crate::app::Message {
@@ -396,6 +478,8 @@ impl page::Page<crate::pages::Message> for Page {
                     .tertiary_action(widget::text::body(validation_msg))
                     .apply(Element::from)
             }
+
+            Dialog::Fingerprint => self.fingerprint_dialog()?,
         };
 
         dialog_element.map(crate::pages::Message::User).into()
@@ -406,7 +490,11 @@ impl page::Page<crate::pages::Message> for Page {
             handle.abort();
         }
 
-        let (task, handle) = cosmic::task::future(async { Self::reload().await }).abortable();
+        let (task, handle) = cosmic::Task::batch([
+            cosmic::task::future(async { Self::reload().await }),
+            cosmic::task::future(async { Message::FingerprintsLoaded(fingerprint::load().await) }),
+        ])
+        .abortable();
         self.on_enter_handle = Some(handle);
         task
     }
@@ -416,6 +504,7 @@ impl page::Page<crate::pages::Message> for Page {
             handle.abort();
         }
 
+        self.cancel_enrollment();
         cosmic::Task::none()
     }
 }
@@ -696,6 +785,12 @@ impl Page {
             }
 
             Message::Dialog(dialog) => {
+                if matches!(self.dialog, Some(Dialog::Fingerprint))
+                    && !matches!(dialog, Some(Dialog::Fingerprint))
+                {
+                    self.cancel_enrollment();
+                    self.enrollment = None;
+                }
                 self.password_hidden = true;
                 self.password_confirm_hidden = true;
                 self.dialog = dialog;
@@ -741,6 +836,101 @@ impl Page {
                 });
             }
 
+            Message::FingerprintsLoaded(fingerprints) => {
+                self.fingerprints = fingerprints;
+            }
+
+            Message::FingerprintAdd => {
+                self.cancel_enrollment();
+                let enrolled = self
+                    .fingerprints
+                    .as_ref()
+                    .map(|fingerprints| fingerprints.enrolled.clone())
+                    .unwrap_or_default();
+                let choices: Vec<Finger> = Finger::ALL
+                    .into_iter()
+                    .filter(|finger| !enrolled.contains(finger))
+                    .collect();
+                if choices.is_empty() {
+                    return cosmic::Task::none();
+                }
+                self.enrollment = Some(Enrollment {
+                    labels: choices.iter().map(|finger| finger.label()).collect(),
+                    choices,
+                    selected: 0,
+                    state: EnrollState::Choosing,
+                });
+                self.dialog = Some(Dialog::Fingerprint);
+            }
+
+            Message::FingerprintSelect(idx) => {
+                if let Some(enrollment) = &mut self.enrollment
+                    && idx < enrollment.choices.len()
+                {
+                    enrollment.selected = idx;
+                }
+            }
+
+            Message::FingerprintEnrollStart => {
+                self.cancel_enrollment();
+                let total = self
+                    .fingerprints
+                    .as_ref()
+                    .map_or(0, |fingerprints| fingerprints.num_stages);
+                let Some(enrollment) = &mut self.enrollment else {
+                    return cosmic::Task::none();
+                };
+                let Some(&finger) = enrollment.choices.get(enrollment.selected) else {
+                    return cosmic::Task::none();
+                };
+                enrollment.state = EnrollState::Scanning {
+                    finger,
+                    passed: 0,
+                    total,
+                    hint: None,
+                };
+                let (cancel, task) = fingerprint::enroll(finger);
+                *self.enroll_cancel.lock().unwrap() = Some(cancel);
+                return task.map(|progress| Message::FingerprintEnroll(progress).into());
+            }
+
+            Message::FingerprintEnroll(progress) => {
+                if let Some(enrollment) = &mut self.enrollment {
+                    enrollment.state.advance(progress);
+                    if matches!(enrollment.state, EnrollState::Completed(_)) {
+                        return cosmic::task::future(async {
+                            Message::FingerprintsLoaded(fingerprint::load().await)
+                        });
+                    }
+                }
+            }
+
+            Message::FingerprintDialogClose => {
+                self.cancel_enrollment();
+                self.enrollment = None;
+                if matches!(self.dialog, Some(Dialog::Fingerprint)) {
+                    self.dialog = None;
+                }
+                return cosmic::task::future(async {
+                    Message::FingerprintsLoaded(fingerprint::load().await)
+                });
+            }
+
+            Message::FingerprintDelete(finger) => {
+                return cosmic::task::future(async move {
+                    Message::FingerprintDeleted(fingerprint::delete(finger).await)
+                });
+            }
+
+            Message::FingerprintDeleted(result) => {
+                if let Err(reason) = result {
+                    tracing::error!(?reason, "failed to delete fingerprint");
+                }
+                return cosmic::task::future(async {
+                    Message::FingerprintsLoaded(fingerprint::load().await)
+                });
+            }
+
             Message::SelectedUserSetAdmin(uid, is_admin) => {
                 return cosmic::task::future(async move {
                     let Ok(conn) = zbus::Connection::system().await else {
@@ -768,6 +958,130 @@ impl Page {
 
         cosmic::Task::none()
     }
+}
+
+impl Page {
+    /// Stop a running enrollment. The enrollment task then stops scanning and releases the reader.
+    fn cancel_enrollment(&self) {
+        if let Some(cancel) = self.enroll_cancel.lock().unwrap().take() {
+            _ = cancel.send(());
+        }
+    }
+
+    fn fingerprint_dialog(&self) -> Option<Element<'_, Message>> {
+        let enrollment = self.enrollment.as_ref()?;
+        let cancel =
+            widget::button::standard(fl!("cancel")).on_press(Message::FingerprintDialogClose);
+
+        let dialog = match &enrollment.state {
+            EnrollState::Choosing => widget::dialog()
+                .title(fl!("fingerprint-add"))
+                .body(fl!("fingerprint-add", "desc"))
+                .control(widget::dropdown(
+                    Cow::Borrowed(&enrollment.labels[..]),
+                    Some(enrollment.selected),
+                    Message::FingerprintSelect,
+                ))
+                .primary_action(
+                    widget::button::suggested(fl!("fingerprint-start"))
+                        .on_press(Message::FingerprintEnrollStart),
+                )
+                .secondary_action(cancel),
+
+            EnrollState::Scanning {
+                finger,
+                passed,
+                total,
+                hint,
+            } => {
+                let progress: Element<'_, Message> = if *total > 0 {
+                    widget::progress_bar::determinate_linear(*passed as f32 / *total as f32).into()
+                } else {
+                    widget::progress_bar::indeterminate_linear().into()
+                };
+                let status = match hint {
+                    Some(reason) => reason.hint(),
+                    None if *total > 0 => fl!(
+                        "fingerprint-progress",
+                        passed = passed.to_string(),
+                        total = total.to_string()
+                    ),
+                    None => String::new(),
+                };
+
+                widget::dialog()
+                    .title(fl!("fingerprint-add"))
+                    .body(fl!("fingerprint-scan", finger = finger.label()))
+                    .control(
+                        column::with_capacity(2)
+                            .push(progress)
+                            .push(text::body(status))
+                            .spacing(cosmic::theme::spacing().space_xs),
+                    )
+                    .secondary_action(cancel)
+            }
+
+            EnrollState::Completed(finger) => widget::dialog()
+                .title(fl!("fingerprint-add"))
+                .body(fl!("fingerprint-done", finger = finger.label()))
+                .primary_action(
+                    widget::button::suggested(fl!("fingerprint-done", "button"))
+                        .on_press(Message::FingerprintDialogClose),
+                ),
+
+            EnrollState::Failed(reason) => widget::dialog()
+                .title(fl!("fingerprint-add"))
+                .body(reason.message())
+                .primary_action(
+                    widget::button::suggested(fl!("fingerprint-try-again"))
+                        .on_press(Message::FingerprintAdd),
+                )
+                .secondary_action(cancel),
+        };
+
+        Some(dialog.into())
+    }
+}
+
+/// Rows for the current user's fingerprints, shown in their expanded account.
+fn fingerprint_rows<'a>(fingerprints: &'a Fingerprints) -> Vec<Element<'a, Message>> {
+    let summary = if fingerprints.enrolled.is_empty() {
+        fl!("fingerprints", "none")
+    } else {
+        fl!("fingerprints", "desc")
+    };
+
+    let add = widget::button::standard(fl!("fingerprint-add")).on_press_maybe(
+        (fingerprints.enrolled.len() < Finger::ALL.len()).then_some(Message::FingerprintAdd),
+    );
+
+    let mut rows = vec![
+        settings::item_row(vec![
+            column::with_capacity(2)
+                .push(text::body(fl!("fingerprints")))
+                .push(text::caption(summary))
+                .width(Length::Fill)
+                .into(),
+            horizontal().width(5.).into(),
+            add.into(),
+        ])
+        .into(),
+    ];
+
+    for &finger in &fingerprints.enrolled {
+        rows.push(
+            settings::item_row(vec![
+                text::body(finger.label()).width(Length::Fill).into(),
+                widget::button::icon(icon::from_name("edit-delete-symbolic"))
+                    .tooltip(fl!("fingerprint-remove"))
+                    .on_press(Message::FingerprintDelete(finger))
+                    .into(),
+            ])
+            .into(),
+        );
+    }
+
+    rows
 }
 
 impl page::AutoBind<crate::pages::Message> for Page {}
@@ -883,6 +1197,14 @@ fn user_list() -> Section<crate::pages::Message> {
                                     })
                                     .into(),
                             ]));
+
+                        if user.id == page.current_user_id
+                            && let Some(fingerprints) = &page.fingerprints
+                        {
+                            for row in fingerprint_rows(fingerprints) {
+                                user_list = user_list.add(row);
+                            }
+                        }
 
                         if page.users.len() > 1 {
                             user_list = user_list.add(settings::item_row(vec![
@@ -1029,4 +1351,69 @@ fn get_encrypt_method() -> String {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scanning(total: u32) -> EnrollState {
+        EnrollState::Scanning {
+            finger: Finger::RightIndex,
+            passed: 0,
+            total,
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn enrollment_progress() {
+        let mut state = scanning(0);
+        state.advance(EnrollProgress::Started { total: 3 });
+        state.advance(EnrollProgress::Event(EnrollEvent::Retry(
+            RetryReason::FingerNotCentered,
+        )));
+        assert_eq!(
+            state,
+            EnrollState::Scanning {
+                finger: Finger::RightIndex,
+                passed: 0,
+                total: 3,
+                hint: Some(RetryReason::FingerNotCentered),
+            }
+        );
+        state.advance(EnrollProgress::Event(EnrollEvent::StagePassed));
+        state.advance(EnrollProgress::Event(EnrollEvent::StagePassed));
+        assert!(matches!(
+            state,
+            EnrollState::Scanning {
+                passed: 2,
+                hint: None,
+                ..
+            }
+        ));
+        state.advance(EnrollProgress::Event(EnrollEvent::Completed));
+        assert_eq!(state, EnrollState::Completed(Finger::RightIndex));
+    }
+
+    #[test]
+    fn enrollment_stage_count_is_capped() {
+        let mut state = scanning(1);
+        state.advance(EnrollProgress::Event(EnrollEvent::StagePassed));
+        state.advance(EnrollProgress::Event(EnrollEvent::StagePassed));
+        assert!(matches!(state, EnrollState::Scanning { passed: 1, .. }));
+    }
+
+    #[test]
+    fn enrollment_failure() {
+        let mut state = scanning(5);
+        state.advance(EnrollProgress::Event(EnrollEvent::Failed(
+            FailReason::DataFull,
+        )));
+        assert_eq!(state, EnrollState::Failed(FailReason::DataFull));
+
+        let mut state = scanning(5);
+        state.advance(EnrollProgress::Error(FailReason::PermissionDenied));
+        assert_eq!(state, EnrollState::Failed(FailReason::PermissionDenied));
+    }
 }

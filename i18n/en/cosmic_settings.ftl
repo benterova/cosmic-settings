@@ -1140,6 +1140,43 @@ invalid-username = Invalid username
 password-mismatch = Password and confirmation must match
 save = Save
 
+fingerprints = Fingerprints
+    .desc = Unlock the screen and approve administrator requests with a fingerprint
+    .none = No fingerprints added
+fingerprint-add = Add fingerprint
+    .desc = Choose a finger to add.
+fingerprint-remove = Remove fingerprint
+fingerprint-start = Start
+fingerprint-try-again = Try again
+fingerprint-scan = Touch the sensor with your { $finger }, lift it, and repeat until the bar is full.
+fingerprint-progress = { $passed } of { $total } scans
+fingerprint-done = Your { $finger } was added.
+    .button = Done
+fingerprint-finger = Finger
+    .right-index = Right index finger
+    .left-index = Left index finger
+    .right-thumb = Right thumb
+    .left-thumb = Left thumb
+    .right-middle = Right middle finger
+    .left-middle = Left middle finger
+    .right-ring = Right ring finger
+    .left-ring = Left ring finger
+    .right-little = Right little finger
+    .left-little = Left little finger
+fingerprint-retry = Try again
+    .scan = Scan not recognized. Touch the sensor again.
+    .swipe-too-short = Swipe was too short. Swipe again.
+    .not-centered = Finger was not centered. Center it on the sensor.
+    .remove-and-retry = Lift your finger and touch the sensor again.
+fingerprint-error = Fingerprint error
+    .failed = The fingerprint could not be added. Try again.
+    .data-full = The fingerprint reader is full. Remove a fingerprint and try again.
+    .disconnected = The fingerprint reader was disconnected.
+    .duplicate = This fingerprint is already added.
+    .permission-denied = Permission to add fingerprints was denied.
+    .in-use = The fingerprint reader is in use by another application.
+    .unknown = The fingerprint reader reported an error.
+
 ## System: Updates
 
 frequency-daily = Daily
