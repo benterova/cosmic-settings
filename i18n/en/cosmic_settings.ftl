@@ -624,6 +624,12 @@ mirroring = Mirroring
 night-light = Night light
     .auto = Automatic (sunset to sunrise)
     .desc = Reduce blue light with warmer colors
+    .custom = Custom times
+    .always = Always on
+    .temperature = Color temperature
+    .schedule = Schedule
+    .start = Turns on at
+    .end = Turns off at
 
 orientation = Orientation
     .standard = Standard

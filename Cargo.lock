@@ -1737,8 +1737,8 @@ dependencies = [
 
 [[package]]
 name = "cosmic-settings-daemon-config"
-version = "1.11.0"
-source = "git+https://github.com/pop-os/cosmic-settings-daemon#212f39a25fde26b53edde98446ec8de5e52c8e31"
+version = "1.12.0"
+source = "git+https://github.com/benterova/cosmic-settings-daemon?branch=night-light#0723ea200582a353c58f21ff12bbcbf8439383b3"
 dependencies = [
  "cosmic-config",
  "serde",

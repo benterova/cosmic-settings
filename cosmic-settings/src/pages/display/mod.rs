@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod arrangement;
-// pub mod night_light;
+pub mod night_light;
 
 use crate::{app, pages};
 use arrangement::Arrangement;
@@ -50,18 +50,7 @@ pub enum Mirroring {
     Mirror(OutputKey),
 }
 
-/// Night light preferences
-// #[derive(Clone, Copy, Debug)]
-// pub enum NightLight {
-/// Toggles night light's automatic scheduling.
-//     AutoSchedule(bool),
-/// Sets the night light schedule.
-//     ManualSchedule,
-/// Changes the preferred night light temperature.
-//     Temperature(f32),
-/// Toggles night light mode
-//     Toggle(bool),
-// }
+pub use night_light::NightLight;
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -84,7 +73,7 @@ pub enum Message {
     /// Configures mirroring status of a display.
     Mirroring(Mirroring),
     /// Handle night light preferences.
-    // NightLight(NightLight),
+    NightLight(NightLight),
     /// Show the night light mode context drawer.
     // NightLightContext,
     /// Set the orientation of a display.
@@ -143,6 +132,8 @@ pub struct Page {
     hotplug_handle: Option<(oneshot::Sender<()>, cosmic::iced::task::Handle)>,
     config: Config,
     cache: ViewCache,
+    /// Night light settings.
+    night_light: night_light::State,
     // context: Option<ContextDrawer>,
     display_arrangement_scrollable: widget::Id,
     /// Tracks the last pan status.
@@ -168,6 +159,7 @@ impl Default for Page {
             hotplug_handle: None,
             config: Config::default(),
             cache: ViewCache::default(),
+            night_light: night_light::State::default(),
             // context: None,
             display_arrangement_scrollable: widget::Id::unique(),
             last_pan: 0.5,
@@ -213,6 +205,7 @@ impl page::Page<crate::pages::Message> for Page {
     ) -> Option<page::Content> {
         Some(vec![
             // Night light
+            sections.insert(night_light::section()),
             // sections.insert(
             //     Section::default()
             //         .descriptions(vec![
@@ -238,6 +231,8 @@ impl page::Page<crate::pages::Message> for Page {
     #[cfg(not(feature = "test"))]
     fn on_enter(&mut self) -> Task<crate::pages::Message> {
         use std::time::Duration;
+
+        self.night_light.reload();
 
         self.cache.orientations = [
             fl!("orientation", "standard"),
@@ -591,8 +586,11 @@ impl Page {
                 } // Mirroring::ProjectToAll => (),
             },
 
-            // Message::NightLight(night_light) => {}
-            //
+            Message::NightLight(message) => {
+                self.night_light.update(message);
+                return Task::none();
+            }
+
             // Message::NightLightContext => {
             //     self.context = Some(ContextDrawer::NightLight);
             //     return cosmic::task::message(app::Message::OpenContextDrawer(

@@ -118,3 +118,7 @@ debug = true
 [patch.crates-io]
 atspi = { git = "https://github.com/wash2/atspi" }
 atspi-common = { git = "https://github.com/wash2/atspi" }
+
+# COSMIC CE: night light config lives on the fork's night-light branch.
+[patch.'https://github.com/pop-os/cosmic-settings-daemon']
+cosmic-settings-daemon-config = { git = "https://github.com/benterova/cosmic-settings-daemon", branch = "night-light" }
