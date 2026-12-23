@@ -21,6 +21,7 @@ use std::time::Duration;
 use upower_zbus::DeviceProxy;
 
 static SCREEN_OFF_TIMES: &[Duration] = &[
+    Duration::from_secs(60),
     Duration::from_secs(2 * 60),
     Duration::from_secs(5 * 60),
     Duration::from_secs(10 * 60),
@@ -111,7 +112,6 @@ impl page::Page<crate::pages::Message> for Page {
         Some(vec![
             sections.insert(battery_info()),
             sections.insert(connected_devices()),
-            sections.insert(profiles()),
             sections.insert(power_saving()),
         ])
     }
@@ -520,6 +520,8 @@ fn connected_devices() -> Section<crate::pages::Message> {
         })
 }
 
+/// Not shown on the tablet: foregroundd decides about speed and power by itself.
+#[allow(dead_code)]
 fn profiles() -> Section<crate::pages::Message> {
     crate::slab!(descriptions {
         _power_desc = fl!("xdg-entry-power-comment");
