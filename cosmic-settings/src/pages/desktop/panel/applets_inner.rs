@@ -8,7 +8,12 @@ use cosmic::iced::id::Internal;
 
 use cosmic::iced;
 use cosmic::iced::core::clipboard::IconSurface;
-use cosmic::widget::{Column, button, column, container, icon, list_column, row, text, text_input};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::core::time::{Duration, Instant};
+use cosmic::widget::{
+    Column, Row, button, column, container, divider, icon, list_column, popover, row, text,
+    text_input,
+};
 
 use cosmic::cosmic_config::{Config, CosmicConfigEntry};
 use cosmic::iced::core::widget::{Operation, Tree, tree};
@@ -21,7 +26,6 @@ use cosmic::iced::{
 use cosmic::{Apply, Element, theme};
 
 use std::borrow::Cow;
-use std::fmt::Debug;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -35,24 +39,29 @@ use tracing::error;
 
 const MIME_TYPE: &str = "text/uri-list";
 
-// pub type OnDndTask<'a, Message> = Box<
-//     dyn Fn(
-//             Box<dyn Send + Sync + Fn() -> platform_specific::wayland::data_device::ActionInner>,
-//         ) -> Message
-//         + 'a,
-// >;
-
 // radius is 8.0
 const DRAG_START_DISTANCE_SQUARED: f32 = 64.0;
 
-pub static APPLET_DND_ICON_ID: LazyLock<window::Id> = LazyLock::new(window::Id::unique);
+/// All rows have the same height, so that they stay in place while one is moved
+/// between them.
+const ROW_HEIGHT: f32 = 60.0;
+const ROW_PADDING: f32 = 8.0;
+/// The part of a row, from its left edge, that a finger can drag at once.
+const HANDLE_WIDTH: f32 = 48.0;
+/// How long to wait for the end of a drag to be reported after its drop.
+const DROP_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Only one page with this list is shown at a time.
+static REORDER_ID: LazyLock<Id> = LazyLock::new(Id::unique);
 
 pub struct Page {
     pub(crate) entity: page::Entity,
     pub(crate) available_entries: Vec<Applet<'static>>,
     pub(crate) config_helper: Option<Config>,
     pub(crate) current_config: Option<CosmicPanelConfig>,
-    pub(crate) reorder_widget_state: Option<(Applet<'static>, CosmicPanelConfig)>,
+    pub(crate) drag: Option<Drag>,
+    /// The applet whose menu is open.
+    pub(crate) menu: Option<String>,
     pub(crate) search: String,
     pub(crate) context: Option<ContextDrawerVariant>,
 }
@@ -74,7 +83,8 @@ impl Default for Page {
             .collect(),
             config_helper,
             current_config,
-            reorder_widget_state: None,
+            drag: None,
+            menu: None,
             search: String::new(),
             context: None,
         }
@@ -149,57 +159,103 @@ impl page::Page<crate::pages::Message> for Page {
         })
     }
 
-    fn on_enter(&mut self) -> Task<crate::pages::Message> {
+    fn on_leave(&mut self) -> Task<crate::pages::Message> {
+        self.leave();
         Task::none()
     }
 }
 
 impl page::AutoBind<crate::pages::Message> for Page {}
 
-#[derive(Clone)]
+/// A place in the panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    /// 0 is the start, 1 the center and 2 the end.
+    segment: usize,
+    /// The applet that follows, unless this is the last place of the segment.
+    before: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Message {
-    RemoveStart(String),
-    RemoveCenter(String),
-    RemoveEnd(String),
-    DetailStart(String),
-    DetailCenter(String),
-    DetailEnd(String),
-    ReorderStart(Vec<Applet<'static>>),
-    ReorderCenter(Vec<Applet<'static>>),
-    ReorderEnd(Vec<Applet<'static>>),
+    Remove(String),
+    /// An applet is picked up.
+    Lift(String),
+    /// The applet that was picked up is over this place.
+    Place(Slot),
+    /// The applet that was picked up is not over the lists.
+    PutBack,
+    /// The applet that was picked up stays where it is.
+    Drop,
+    Cancel,
+    /// Moves an applet without dragging it.
+    Move(String, Slot),
+    Menu(Option<String>),
     Applets(Vec<Applet<'static>>),
     PanelConfig(Box<CosmicPanelConfig>),
-    StartDnd(Applet<'static>),
-    // DnDTask(Arc<Box<dyn Send + Sync + Fn() -> ActionInner>>),
     Search(String),
     AddApplet(Applet<'static>),
     AddAppletDrawer,
-    Save,
-    Cancel,
 }
 
-impl Debug for Message {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Message::ReorderStart(_) => write!(f, "ReorderStart"),
-            Message::ReorderCenter(_) => write!(f, "ReorderCenter"),
-            Message::ReorderEnd(_) => write!(f, "ReorderEnd"),
-            Message::Applets(_) => write!(f, "Applets"),
-            Message::PanelConfig(_) => write!(f, "PanelConfig"),
-            Message::StartDnd(_) => write!(f, "StartDnd"),
-            // Message::DnDTask(_) => write!(f, "DnDTask"),
-            Message::Save => write!(f, "ApplyReorder"),
-            Message::RemoveStart(_) => write!(f, "RemoveStart"),
-            Message::RemoveCenter(_) => write!(f, "RemoveCenter"),
-            Message::RemoveEnd(_) => write!(f, "RemoveEnd"),
-            Message::DetailStart(_) => write!(f, "DetailStart"),
-            Message::DetailCenter(_) => write!(f, "DetailCenter"),
-            Message::DetailEnd(_) => write!(f, "DetailEnd"),
-            Message::Cancel => write!(f, "Cancel"),
-            Message::Search(_) => write!(f, "Search"),
-            Message::AddApplet(_) => write!(f, "AddApplet"),
-            Message::AddAppletDrawer => write!(f, "AddAppletDialogue"),
+/// The applet that is dragged.
+#[derive(Clone, Debug)]
+pub struct Drag {
+    id: String,
+    /// The order to return to.
+    home: Segments,
+}
+
+/// The applets of the start, the center and the end, in their order.
+///
+/// Changing the order takes an applet out and puts it in again in one step. No
+/// applet can get lost, whatever a drag does. This includes those that are in the
+/// configuration but not installed, which are not shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Segments([Vec<String>; 3]);
+
+impl Segments {
+    fn of(config: &CosmicPanelConfig) -> Self {
+        let (start, end) = config.plugins_wings.clone().unwrap_or_default();
+        Self([
+            start,
+            config.plugins_center.clone().unwrap_or_default(),
+            end,
+        ])
+    }
+
+    fn write(self, config: &mut CosmicPanelConfig) {
+        let [start, center, end] = self.0;
+        if config.plugins_wings.is_some() || !start.is_empty() || !end.is_empty() {
+            config.plugins_wings = Some((start, end));
         }
+        if config.plugins_center.is_some() || !center.is_empty() {
+            config.plugins_center = Some(center);
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.0.iter().flatten().any(|other| other == id)
+    }
+
+    fn place(&mut self, id: &str, slot: &Slot) {
+        if slot.segment >= self.0.len() || slot.before.as_deref() == Some(id) {
+            return;
+        }
+        let Some((segment, index)) = self.0.iter().enumerate().find_map(|(segment, list)| {
+            let index = list.iter().position(|other| other == id)?;
+            Some((segment, index))
+        }) else {
+            return;
+        };
+        let applet = self.0[segment].remove(index);
+        let list = &mut self.0[slot.segment];
+        let index = slot
+            .before
+            .as_ref()
+            .and_then(|before| list.iter().position(|other| other == before))
+            .unwrap_or(list.len());
+        list.insert(index, applet);
     }
 }
 
@@ -208,6 +264,22 @@ pub enum ContextDrawerVariant {
 }
 
 impl Page {
+    /// Shows the applet that is dragged where it came from.
+    fn put_back(&mut self) {
+        if let Some(drag) = self.drag.as_ref()
+            && let Some(config) = self.current_config.as_mut()
+        {
+            drag.home.clone().write(config);
+        }
+    }
+
+    /// Ends a drag that the page can no longer follow.
+    pub(crate) fn leave(&mut self) {
+        self.put_back();
+        self.drag = None;
+        self.menu = None;
+    }
+
     pub fn save(&self) {
         let Some(config) = self.current_config.as_ref() else {
             error!("No panel config. Failed to save applets.");
@@ -295,102 +367,72 @@ impl Page {
     pub fn update(&mut self, message: Message) -> Task<app::Message> {
         match message {
             Message::PanelConfig(c) => {
+                let segments = Segments::of(&c);
                 self.current_config = Some(*c);
-            }
-
-            Message::ReorderStart(start_list) => {
-                let Some(config) = self.current_config.as_mut() else {
-                    return Task::none();
-                };
-                let Some((list, _)) = config.plugins_wings.as_mut() else {
-                    config.plugins_wings = Some((
-                        start_list
-                            .into_iter()
-                            .map(|a: Applet| a.id.into())
-                            .collect(),
-                        Vec::new(),
-                    ));
-                    return Task::none();
-                };
-                *list = start_list.into_iter().map(|a| a.id.into()).collect();
-            }
-            Message::ReorderCenter(center_list) => {
-                let Some(config) = self.current_config.as_mut() else {
-                    return Task::none();
-                };
-                let Some(list) = config.plugins_center.as_mut() else {
-                    config.plugins_center = Some(
-                        center_list
-                            .into_iter()
-                            .map(|a: Applet| a.id.into())
-                            .collect(),
-                    );
-                    return Task::none();
-                };
-                *list = center_list.into_iter().map(|a| a.id.into()).collect();
-            }
-            Message::ReorderEnd(end_list) => {
-                let Some(config) = self.current_config.as_mut() else {
-                    return Task::none();
-                };
-                let Some((_, list)) = config.plugins_wings.as_mut() else {
-                    config.plugins_wings = Some((
-                        Vec::new(),
-                        end_list.into_iter().map(|a: Applet| a.id.into()).collect(),
-                    ));
-                    return Task::none();
-                };
-                *list = end_list.into_iter().map(|a| a.id.into()).collect();
+                self.drag = self.drag.take().and_then(|drag| {
+                    segments.contains(&drag.id).then_some(Drag {
+                        id: drag.id,
+                        home: segments,
+                    })
+                });
             }
             Message::Applets(applets) => {
                 self.available_entries = applets;
             }
-            Message::StartDnd(applet) => {
-                self.reorder_widget_state =
-                    Some((applet, self.current_config.clone().unwrap_or_default()));
-                return Task::none();
+            Message::Lift(id) => {
+                self.menu = None;
+                self.put_back();
+                if let Some(config) = self.current_config.as_ref() {
+                    let home = Segments::of(config);
+                    self.drag = home.contains(&id).then_some(Drag { id, home });
+                }
             }
-            Message::Save => {
-                self.reorder_widget_state = None;
-                self.save();
+            Message::Place(slot) => {
+                if let Some(drag) = self.drag.as_ref()
+                    && let Some(config) = self.current_config.as_mut()
+                {
+                    let mut segments = Segments::of(config);
+                    segments.place(&drag.id, &slot);
+                    segments.write(config);
+                }
             }
-            Message::RemoveStart(to_remove) => {
-                let Some(config) = self.current_config.as_mut() else {
-                    return Task::none();
-                };
-                let Some((list, _)) = config.plugins_wings.as_mut() else {
-                    return Task::none();
-                };
-                list.retain(|id| id != &to_remove);
-                self.save();
-            }
-            Message::RemoveCenter(to_remove) => {
-                let Some(config) = self.current_config.as_mut() else {
-                    return Task::none();
-                };
-                let Some(list) = config.plugins_center.as_mut() else {
-                    return Task::none();
-                };
-                list.retain(|id| id != &to_remove);
-                self.save();
-            }
-            Message::RemoveEnd(to_remove) => {
-                let Some(config) = self.current_config.as_mut() else {
-                    return Task::none();
-                };
-                let Some((_, list)) = config.plugins_wings.as_mut() else {
-                    return Task::none();
-                };
-                list.retain(|id| id != &to_remove);
-                self.save();
-            }
-            Message::DetailStart(_) | Message::DetailCenter(_) | Message::DetailEnd(_) => {
-                // TODO ask design team
+            Message::PutBack => self.put_back(),
+            Message::Drop => {
+                if let Some(drag) = self.drag.take()
+                    && let Some(config) = self.current_config.as_ref()
+                    && Segments::of(config) != drag.home
+                {
+                    self.save();
+                }
             }
             Message::Cancel => {
-                if let Some((_, config)) = self.reorder_widget_state.take() {
-                    self.current_config = Some(config);
+                self.put_back();
+                self.drag = None;
+            }
+            Message::Move(id, slot) => {
+                self.menu = None;
+                let Some(config) = self.current_config.as_mut() else {
+                    return Task::none();
+                };
+                let mut segments = Segments::of(config);
+                segments.place(&id, &slot);
+                segments.write(config);
+                self.save();
+            }
+            Message::Menu(menu) => {
+                self.menu = menu;
+            }
+            Message::Remove(to_remove) => {
+                self.menu = None;
+                let Some(config) = self.current_config.as_mut() else {
+                    return Task::none();
+                };
+                let mut segments = Segments::of(config);
+                for list in &mut segments.0 {
+                    list.retain(|id| id != &to_remove);
                 }
+                segments.write(config);
+                self.save();
             }
             Message::Search(text) => {
                 self.search = text;
@@ -427,111 +469,25 @@ pub fn lists<
     msg_map: T,
 ) -> Section<crate::pages::Message> {
     Section::default().view::<P>(move |_binder, page, _section| {
-        let cosmic::cosmic_theme::Spacing {
-            space_xxs,
-            space_xs,
-            ..
-        } = theme::spacing();
         let page = page.inner();
         let Some(config) = page.current_config.as_ref() else {
             return Element::from(text::body(fl!("unknown")));
         };
+        let segments = Segments::of(config);
+        let is_home = page.drag.as_ref().is_none_or(|drag| drag.home == segments);
+        let shown = segments.0.map(|list| {
+            list.iter()
+                .filter_map(|id| page.available_entries.iter().find(|e| e.id == id.as_str()))
+                .map(Applet::borrowed)
+                .collect()
+        });
 
-        column::with_children([
-            column::with_children([
-                text::body(fl!("start-segment")).into(),
-                AppletReorderList::new(
-                    config
-                        .plugins_wings
-                        .as_ref()
-                        .map(|list| {
-                            list.0
-                                .iter()
-                                .filter_map(|id| {
-                                    page.available_entries
-                                        .iter()
-                                        .find(|e| e.id.as_ref() == id.as_str())
-                                        .map(Applet::borrowed)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    Message::StartDnd,
-                    // |a| Message::DnDTask(Arc::new(a)),
-                    Message::RemoveStart,
-                    Message::DetailStart,
-                    Message::ReorderStart,
-                    Message::Save,
-                    Message::Cancel,
-                    page.reorder_widget_state.as_ref().map(|(a, _)| a.clone()),
-                )
-                .into(),
-            ])
-            .spacing(space_xxs)
-            .into(),
-            column::with_children([
-                text::body(fl!("center-segment")).into(),
-                AppletReorderList::new(
-                    config
-                        .plugins_center
-                        .as_ref()
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(|id| {
-                                    page.available_entries
-                                        .iter()
-                                        .find(|e| e.id.as_ref() == id.as_str())
-                                        .map(Applet::borrowed)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    Message::StartDnd,
-                    // |a| Message::DnDTask(Arc::new(a)),
-                    Message::RemoveCenter,
-                    Message::DetailCenter,
-                    Message::ReorderCenter,
-                    Message::Save,
-                    Message::Cancel,
-                    page.reorder_widget_state.as_ref().map(|(a, _)| a.clone()),
-                )
-                .into(),
-            ])
-            .spacing(space_xxs)
-            .into(),
-            column::with_children([
-                text::body(fl!("end-segment")).into(),
-                AppletReorderList::new(
-                    config
-                        .plugins_wings
-                        .as_ref()
-                        .map(|list| {
-                            list.1
-                                .iter()
-                                .filter_map(|id| {
-                                    page.available_entries
-                                        .iter()
-                                        .find(|e| e.id.as_ref() == id.as_str())
-                                        .map(Applet::borrowed)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    Message::StartDnd,
-                    // |a| Message::DnDTask(Arc::new(a)),
-                    Message::RemoveEnd,
-                    Message::DetailEnd,
-                    Message::ReorderEnd,
-                    Message::Save,
-                    Message::Cancel,
-                    page.reorder_widget_state.as_ref().map(|(a, _)| a.clone()),
-                )
-                .into(),
-            ])
-            .spacing(space_xxs)
-            .into(),
-        ])
-        .spacing(space_xs)
+        AppletReorderList::new(
+            shown,
+            page.drag.as_ref().map(|drag| drag.id.as_str()),
+            is_home,
+            page.menu.as_deref(),
+        )
         .apply(Element::from)
         .map(msg_map)
     })
@@ -594,218 +550,176 @@ impl Applet<'static> {
     }
 }
 
-impl Applet<'_> {
-    fn into_owned(self) -> Applet<'static> {
-        Applet {
-            id: Cow::from(self.id.into_owned()),
-            name: Cow::from(self.name.into_owned()),
-            description: Cow::from(self.description.into_owned()),
-            icon: Cow::from(self.icon.into_owned()),
-            path: Cow::from(self.path.into_owned()),
-        }
-    }
-}
-
+/// A list of the applets of all three segments, which can be reordered by dragging.
 // TODO A11y / keyboard support
-#[allow(dead_code)]
-pub struct AppletReorderList<'a, Message> {
-    id: Id,
-    info: Vec<Applet<'a>>,
-    on_create_dnd_source: Box<dyn Fn(Applet<'static>) -> Message + 'a>,
-    // on_dnd_task_produced: OnDndTask<'a, Message>,
-    on_reorder: Box<dyn Fn(Vec<Applet<'static>>) -> Message + 'a>,
-    on_finish: Option<Message>,
-    on_cancel: Option<Message>,
+pub struct AppletReorderList<'a> {
+    shown: [Vec<Applet<'a>>; 3],
+    /// The applet that is dragged. It is also in the lists.
+    dragged: Option<&'a str>,
+    is_home: bool,
     inner: Element<'a, Message>,
-    active_applet_offer: Option<Applet<'a>>,
 }
 
-impl<'a, Message: 'static + Clone> AppletReorderList<'a, Message> {
-    #[allow(clippy::too_many_arguments)]
+/// Where the parts of the list are.
+struct Places {
+    /// The lists without their titles.
+    lists: [Rectangle; 3],
+    rows: [Vec<Rectangle>; 3],
+}
+
+impl<'a> AppletReorderList<'a> {
     #[must_use]
-    /// new applet list which can be reordered and dragged
     pub fn new(
-        info: Vec<Applet<'a>>,
-        on_create_dnd_source: impl Fn(Applet<'static>) -> Message + 'a,
-        on_remove: impl Fn(String) -> Message + 'a,
-        _on_details: impl Fn(String) -> Message + 'a,
-        on_reorder: impl Fn(Vec<Applet<'static>>) -> Message + 'a,
-        on_apply_reorder: Message,
-        on_cancel: Message,
-        active_dnd: Option<Applet<'a>>,
+        shown: [Vec<Applet<'a>>; 3],
+        dragged: Option<&'a str>,
+        is_home: bool,
+        menu: Option<&str>,
     ) -> Self {
         let cosmic::cosmic_theme::Spacing {
-            space_xxxs,
             space_xxs,
             space_xs,
             ..
         } = theme::spacing();
-        let applet_buttons = info
-            .clone()
-            .into_iter()
-            .map(|info| {
-                let id_clone = info.id.to_string();
-                let is_dragged = active_dnd.as_ref().is_some_and(|dnd| dnd.id == info.id);
 
-                let content = if is_dragged {
-                    row([]).height(Length::Fixed(32.0))
-                } else {
-                    row::with_children(vec![
-                        icon::from_name("grip-lines-symbolic")
-                            .symbolic(true)
-                            .size(16)
-                            .into(),
-                        icon::from_name(info.icon).size(32).into(),
-                        column::with_capacity(2)
-                            .spacing(space_xxxs)
-                            .width(Length::Fill)
-                            .push(text::body(info.name))
-                            .push_maybe(if info.description.is_empty() {
-                                None
-                            } else {
-                                Some(text::caption(info.description))
-                            })
-                            .into(),
-                        button::icon(icon::from_name("edit-delete-symbolic"))
-                            .extra_small()
-                            .on_press(on_remove(id_clone.clone()))
-                            .into(),
-                    ])
-                    .spacing(space_xs)
-                    .align_y(Alignment::Center)
-                };
+        let titles = [
+            fl!("start-segment"),
+            fl!("center-segment"),
+            fl!("end-segment"),
+        ];
+        let segments = titles.into_iter().enumerate().map(|(segment, title)| {
+            let rows = shown[segment].iter().enumerate().map(|(index, applet)| {
+                if dragged == Some(applet.id.as_ref()) {
+                    return row_container(Row::new().into(), true);
+                }
+                let menu =
+                    (menu == Some(applet.id.as_ref())).then(|| applet_menu(&shown, segment, index));
 
-                container(content)
-                    .padding(8)
-                    .width(Length::Fill)
-                    .class(theme::Container::Custom(Box::new(move |theme| {
-                        let mut style =
-                            container::Catalog::style(theme, &theme::Container::Primary);
-                        style.border.radius = theme.cosmic().radius_s().into();
-                        if is_dragged {
-                            style.border.color = theme.cosmic().accent_color().into();
-                            style.border.width = 2.0;
-                            style.background = Some(
-                                Color::from(theme.cosmic().accent_color().with_alpha(0.1)).into(),
-                            );
-                        } else {
-                            style.background =
-                                Some(Color::from(theme.cosmic().bg_component_color()).into());
-                        }
-                        style
-                    })))
-                    .into()
-            })
-            .collect::<Vec<_>>();
+                row_container(applet_row(applet, Some(menu)), false)
+            });
+            let list = if shown[segment].is_empty() {
+                place_here()
+            } else {
+                Column::with_children(rows).spacing(space_xxs).into()
+            };
+
+            column::with_children([text::body(title).into(), list])
+                .spacing(space_xxs)
+                .into()
+        });
 
         Self {
-            id: Id::unique(),
-            info,
-            on_create_dnd_source: Box::new(on_create_dnd_source),
-            // on_dnd_task_produced: Box::new(on_dnd_task_produced),
-            on_reorder: Box::new(on_reorder),
-            on_finish: Some(on_apply_reorder),
-            on_cancel: Some(on_cancel),
-            inner: if applet_buttons.is_empty() {
-                container(
-                    text::body(fl!("place-here"))
-                        .class(theme::Text::Color(
-                            theme::active()
-                                .cosmic()
-                                .on_bg_component_color()
-                                .with_alpha(0.75)
-                                .into(),
-                        ))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .center(),
-                )
-                .width(Length::Fill)
-                .height(Length::Fixed(48.0))
-                .padding(8)
-                .class(theme::Container::Custom(Box::new(|theme| {
-                    container::Style {
-                        border: Border {
-                            radius: theme.cosmic().radius_s().into(),
-                            color: theme.cosmic().bg_divider().with_alpha(0.5).into(),
-                            width: 2.0,
-                        },
-                        ..Default::default()
-                    }
-                })))
-                .into()
-            } else {
-                Column::with_children(applet_buttons)
-                    .spacing(space_xxs)
-                    .into()
-            },
-            active_applet_offer: active_dnd,
+            inner: Column::with_children(segments).spacing(space_xs).into(),
+            shown,
+            dragged,
+            is_home,
         }
     }
 
-    #[must_use]
-    /// reorders the list of applets given:
-    /// - the bounds of the list
-    /// - the current mouse position during a drag
-    /// - the applet being offered to this list
-    fn get_reordered(
+    fn places(&self, layout: layout::Layout<'_>) -> Option<Places> {
+        let mut places = Places {
+            lists: [Rectangle::default(); 3],
+            rows: Default::default(),
+        };
+        for (index, segment) in layout.children().next()?.children().enumerate().take(3) {
+            let list = segment.children().nth(1)?;
+            places.lists[index] = list.bounds();
+            if !self.shown[index].is_empty() {
+                places.rows[index] = list.children().map(|row| row.bounds()).collect();
+            }
+        }
+        Some(places)
+    }
+
+    /// Returns the applet at a position, and the bounds of its row.
+    fn applet_at(&self, places: &Places, position: Point) -> Option<(&Applet<'a>, Rectangle)> {
+        self.shown
+            .iter()
+            .flatten()
+            .zip(places.rows.iter().flatten().copied())
+            .find(|(_, row)| row.contains(position))
+    }
+
+    /// Returns the place for the dragged applet at a position.
+    fn slot_at(&self, places: &Places, position: Point) -> Slot {
+        // The title of a segment belongs to it.
+        let gap = f32::from(theme::spacing().space_xxs) / 2.0;
+        let segment = places.lists[..2]
+            .iter()
+            .position(|list| position.y < list.y + list.height + gap)
+            .unwrap_or(2);
+        let before = self.shown[segment]
+            .iter()
+            .zip(&places.rows[segment])
+            .filter(|(applet, _)| self.dragged != Some(applet.id.as_ref()))
+            .find(|(_, row)| position.y < row.center_y())
+            .map(|(applet, _)| applet.id.to_string());
+
+        Slot { segment, before }
+    }
+
+    /// Returns the place where the dragged applet is shown.
+    fn current_slot(&self) -> Option<Slot> {
+        let dragged = self.dragged?;
+        self.shown.iter().enumerate().find_map(|(segment, list)| {
+            let index = list.iter().position(|applet| applet.id == dragged)?;
+            Some(slot_before(segment, list.get(index + 1)))
+        })
+    }
+
+    /// Follows the drag to a position in the window. Returns whether it is over the lists.
+    fn drag_to(
         &self,
-        layout: &layout::Layout,
-        pos: Point,
-        offered_applet: Applet<'a>,
-    ) -> Vec<Applet<'a>> {
-        let space_xxs = theme::spacing().space_xxs;
-        let mut reordered: Vec<_> = self.info.clone();
-
-        if !layout.bounds().contains(pos) {
-            // applets shouldn't be in two lists at once
-            reordered.retain(|a| a != &offered_applet);
-
-            return reordered;
-        }
-
-        // special case
-        if reordered.is_empty() {
-            reordered.push(offered_applet);
-            return reordered;
-        }
-
-        // special case
-        if reordered.len() == 1 && reordered[0] == offered_applet {
-            return reordered;
-        }
-
-        let height = (layout.bounds().height - space_xxs as f32 * (self.info.len() - 1) as f32)
-            / self.info.len() as f32;
-
-        let mut found = false;
-        let mut y = layout.bounds().y;
-
-        for i in 0..=reordered.len() {
-            if i == 0 || i == reordered.len() {
-                y += height / 2.0;
-            } else {
-                y += height + space_xxs as f32;
+        layout: layout::Layout<'_>,
+        position: Point,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let Some(places) = self
+            .places(layout)
+            .filter(|_| drop_area(layout.bounds()).contains(position))
+        else {
+            if !self.is_home {
+                shell.publish(Message::PutBack);
             }
-            if pos.y <= y {
-                reordered.insert(i, offered_applet.clone());
-                let mut index = 0;
-                reordered.retain(|a| {
-                    let ret = a != &offered_applet || index == i;
-                    index += 1;
-                    ret
-                });
-
-                found = true;
-                break;
-            }
+            return false;
+        };
+        let slot = self.slot_at(&places, position);
+        if self.dragged.is_some() && self.current_slot().as_ref() != Some(&slot) {
+            shell.publish(Message::Place(slot));
         }
-        if !found {
-            reordered.retain(|a| a != &offered_applet);
-            reordered.push(offered_applet);
-        }
+        true
+    }
 
-        reordered
+    /// Starts to drag the applet at a position.
+    fn lift(
+        &self,
+        layout: layout::Layout<'_>,
+        start: Point,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) -> Gesture {
+        let Some(places) = self.places(layout) else {
+            return Gesture::None;
+        };
+        let Some((applet, row)) = self.applet_at(&places, start) else {
+            return Gesture::None;
+        };
+
+        iced::core::clipboard::start_dnd::<cosmic::Theme, cosmic::Renderer>(
+            clipboard,
+            false,
+            Some(iced::core::clipboard::DndSource::Widget(REORDER_ID.clone())),
+            Some(IconSurface::new(
+                dnd_icon(applet, row.size()),
+                tree::State::None,
+                // The row stays where it was below the finger.
+                Vector::new(row.x - start.x, row.y - start.y),
+            )),
+            Box::new(AppletString(applet.path.to_path_buf())),
+            DndAction::Move,
+        );
+        shell.publish(Message::Lift(applet.id.to_string()));
+
+        Gesture::Dragging(Dragging::default())
     }
 
     /// Returns the drag id of the destination.
@@ -814,74 +728,253 @@ impl<'a, Message: 'static + Clone> AppletReorderList<'a, Message> {
     /// Panics if the destination has been assigned a Set id, which is invalid.
     #[must_use]
     pub fn get_drag_id(&self) -> u128 {
-        match &self.id.0 {
+        match &REORDER_ID.0 {
             Internal::Unique(id) | Internal::Custom(id, _) => *id as u128,
             Internal::Set(_) => panic!("Invalid Id assigned to dnd destination."),
         }
     }
 }
 
-#[must_use]
-/// mark this as a dnd icon
-pub fn dnd_icon(info: Applet<'static>, layout: &layout::Layout) -> AppletReorderList<'static, ()> {
-    AppletReorderList::<'static, ()> {
-        id: Id::unique(),
-        info: Vec::new(),
-        on_create_dnd_source: Box::new(|_| unimplemented!()),
-        // on_dnd_task_produced: Box::new(|_| unimplemented!()),
-        on_reorder: Box::new(|_| unimplemented!()),
-        on_finish: None,
-        inner: container(
-            row::with_children(vec![
-                icon::from_name("grip-lines-symbolic")
-                    .size(16)
-                    .symbolic(true)
-                    .into(),
-                icon::from_name(info.icon.into_owned()).size(32).into(),
-                column::with_capacity(2)
-                    .spacing(4.0)
-                    .width(Length::Fill)
-                    .push(text::body(info.name))
-                    .push_maybe(if info.description.is_empty() {
-                        None
-                    } else {
-                        Some(text::caption(info.description))
-                    })
-                    .into(),
-                button::icon(icon::from_name("edit-delete-symbolic"))
-                    .extra_small()
-                    .into(),
-            ])
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(layout.bounds().width))
-        .padding(8)
-        .class(theme::Container::Custom(Box::new(move |theme| {
-            let mut style = container::Catalog::style(theme, &theme::Container::Primary);
-            style.background = Some(Color::from(theme.cosmic().bg_component_color()).into());
-            style.border.radius = theme.cosmic().radius_s().into();
-            style.border.color = theme.cosmic().bg_divider().into();
-            style.border.width = 1.0;
-            style
-        })))
-        .into(),
-        on_cancel: None,
-        active_applet_offer: None,
+/// Where an applet can be dropped. Just below the last row is meant as the last place.
+fn drop_area(lists: Rectangle) -> Rectangle {
+    Rectangle {
+        height: lists.height + ROW_HEIGHT,
+        ..lists
     }
 }
 
-impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
-    for AppletReorderList<'_, Message>
-where
-    Message: Clone,
-{
+fn slot_before(segment: usize, next: Option<&Applet<'_>>) -> Slot {
+    Slot {
+        segment,
+        before: next.map(|applet| applet.id.to_string()),
+    }
+}
+
+/// Returns the places one step up and one step down from an applet.
+fn steps(shown: &[Vec<Applet<'_>>; 3], segment: usize, index: usize) -> [Option<Slot>; 2] {
+    let list = &shown[segment];
+    let up = if index > 0 {
+        Some(slot_before(segment, list.get(index - 1)))
+    } else {
+        segment.checked_sub(1).map(|above| slot_before(above, None))
+    };
+    let down = if index + 1 < list.len() {
+        Some(slot_before(segment, list.get(index + 2)))
+    } else {
+        shown
+            .get(segment + 1)
+            .map(|below| slot_before(segment + 1, below.first()))
+    };
+    [up, down]
+}
+
+fn applet_menu(
+    shown: &[Vec<Applet<'_>>; 3],
+    segment: usize,
+    index: usize,
+) -> Element<'static, Message> {
+    let id = shown[segment][index].id.to_string();
+    let item = |label: String, slot: Option<Slot>| {
+        text::body(label)
+            .align_y(Alignment::Center)
+            .height(Length::Fill)
+            .apply(button::custom)
+            .height(Length::Fixed(cosmic::config::touch_size(36.0, 48.0)))
+            .padding([0, theme::spacing().space_xs])
+            .width(Length::Fill)
+            .class(theme::Button::MenuItem)
+            .on_press_maybe(slot.map(|slot| Message::Move(id.clone(), slot)))
+            .apply(Element::from)
+    };
+    let [up, down] = steps(shown, segment, index);
+    let to_segment = [
+        fl!("move-to-start-segment"),
+        fl!("move-to-center-segment"),
+        fl!("move-to-end-segment"),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter(|(other, _)| *other != segment)
+    .map(|(other, label)| item(label, Some(slot_before(other, None))));
+
+    column::with_capacity(5)
+        .push(item(fl!("keyboard-sources", "move-up"), up))
+        .push(item(fl!("keyboard-sources", "move-down"), down))
+        .push(container(divider::horizontal::default()).padding(8))
+        .extend(to_segment)
+        .width(Length::Fixed(240.0))
+        .apply(container)
+        .padding(theme::spacing().space_xxs)
+        .class(theme::Container::Dropdown)
+        .into()
+}
+
+/// The content of a row. `menu` is `None` for a row without buttons, and holds the
+/// open menu of a row that has it open.
+fn applet_row<'a, M: Clone + 'static + From<RowMessage>>(
+    applet: &Applet<'a>,
+    menu: Option<Option<Element<'static, M>>>,
+) -> Element<'a, M> {
+    let cosmic::cosmic_theme::Spacing {
+        space_xxxs,
+        space_xs,
+        ..
+    } = theme::spacing();
+    let one_line = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+
+    let buttons = menu.map(|menu| {
+        let is_open = menu.is_some();
+        let id = applet.id.to_string();
+        let more = button::icon(icon::from_name("view-more-symbolic"))
+            .extra_small()
+            .on_press(RowMessage::Menu((!is_open).then(|| id.clone())).into());
+        let more = match menu {
+            Some(menu) => popover(more)
+                .position(popover::Position::Bottom)
+                .popup(menu)
+                .on_close(RowMessage::Menu(None).into())
+                .into(),
+            None => Element::from(more),
+        };
+        let remove = button::icon(icon::from_name("edit-delete-symbolic"))
+            .extra_small()
+            .on_press(RowMessage::Remove(id).into());
+
+        row::with_children([more, remove.into()])
+            .spacing(space_xs)
+            .align_y(Alignment::Center)
+    });
+
+    row::with_capacity(4)
+        .push(
+            icon::from_name("grip-lines-symbolic")
+                .symbolic(true)
+                .size(16),
+        )
+        .push(icon::from_name(applet.icon.to_string()).size(32))
+        .push(
+            column::with_capacity(2)
+                .spacing(space_xxxs)
+                .width(Length::Fill)
+                .push(text::body(applet.name.clone()).ellipsize(one_line))
+                .push_maybe(
+                    (!applet.description.is_empty())
+                        .then(|| text::caption(applet.description.clone()).ellipsize(one_line)),
+                ),
+        )
+        .push_maybe(buttons)
+        .spacing(space_xs)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// What the buttons of a row do.
+#[derive(Clone, Debug)]
+enum RowMessage {
+    Menu(Option<String>),
+    Remove(String),
+}
+
+impl From<RowMessage> for Message {
+    fn from(message: RowMessage) -> Self {
+        match message {
+            RowMessage::Menu(menu) => Message::Menu(menu),
+            RowMessage::Remove(id) => Message::Remove(id),
+        }
+    }
+}
+
+/// The row below the finger has no buttons.
+impl From<RowMessage> for () {
+    fn from(_: RowMessage) -> Self {}
+}
+
+/// The background of a row, or an empty frame where the dragged applet will be.
+fn row_container<'a, M: 'static>(content: Element<'a, M>, is_place: bool) -> Element<'a, M> {
+    container(content)
+        .padding([0.0, ROW_PADDING])
+        .width(Length::Fill)
+        .height(Length::Fixed(ROW_HEIGHT))
+        .align_y(Alignment::Center)
+        .class(theme::Container::Custom(Box::new(move |theme| {
+            let mut style = container::Catalog::style(theme, &theme::Container::Primary);
+            style.border.radius = theme.cosmic().radius_s().into();
+            if is_place {
+                style.border.color = theme.cosmic().accent_color().into();
+                style.border.width = 2.0;
+                style.background =
+                    Some(Color::from(theme.cosmic().accent_color().with_alpha(0.1)).into());
+            } else {
+                style.background = Some(Color::from(theme.cosmic().bg_component_color()).into());
+            }
+            style
+        })))
+        .into()
+}
+
+/// The frame of a segment without applets.
+fn place_here() -> Element<'static, Message> {
+    container(
+        text::body(fl!("place-here"))
+            .class(theme::Text::Color(
+                theme::active()
+                    .cosmic()
+                    .on_bg_component_color()
+                    .with_alpha(0.75)
+                    .into(),
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center(),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(ROW_HEIGHT))
+    .padding(8)
+    .class(theme::Container::Custom(Box::new(|theme| {
+        container::Style {
+            border: Border {
+                radius: theme.cosmic().radius_s().into(),
+                color: theme.cosmic().bg_divider().with_alpha(0.5).into(),
+                width: 2.0,
+            },
+            ..Default::default()
+        }
+    })))
+    .into()
+}
+
+/// The row that follows the pointer or the finger.
+fn dnd_icon(applet: &Applet<'_>, size: Size) -> Element<'static, ()> {
+    let applet = Applet {
+        id: Cow::from(applet.id.to_string()),
+        name: Cow::from(applet.name.to_string()),
+        description: Cow::from(applet.description.to_string()),
+        icon: Cow::from(applet.icon.to_string()),
+        path: Cow::from(applet.path.to_path_buf()),
+    };
+    container(applet_row(&applet, None))
+        .padding([0.0, ROW_PADDING])
+        .width(Length::Fixed(size.width))
+        .height(Length::Fixed(size.height))
+        .align_y(Alignment::Center)
+        .class(theme::Container::Custom(Box::new(|theme| {
+            let mut style = container::Catalog::style(theme, &theme::Container::Primary);
+            style.background = Some(Color::from(theme.cosmic().bg_component_color()).into());
+            style.border.radius = theme.cosmic().radius_s().into();
+            style.border.color = theme.cosmic().accent_color().into();
+            style.border.width = 1.0;
+            style
+        })))
+        .into()
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for AppletReorderList<'_> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<ReorderWidgetState>()
+        tree::Tag::of::<Gesture>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(ReorderWidgetState::new())
+        tree::State::new(Gesture::None)
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -916,7 +1009,7 @@ where
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation<()>,
     ) {
-        operation.container(Some(&self.id), layout.bounds());
+        operation.container(Some(&*REORDER_ID), layout.bounds());
 
         self.inner.as_widget_mut().operate(
             &mut tree.children[0],
@@ -926,7 +1019,7 @@ where
         );
     }
 
-    #[allow(clippy::too_many_lines, clippy::needless_match)]
+    #[allow(clippy::too_many_lines)]
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -938,7 +1031,6 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let space_xxs = theme::spacing().space_xxs;
         self.inner.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -953,208 +1045,156 @@ where
             return;
         }
 
-        let height = (layout.bounds().height
-            - space_xxs as f32 * (self.info.len().saturating_sub(1)) as f32)
-            / self.info.len() as f32;
-        let state = tree.state.downcast_mut::<ReorderWidgetState>();
+        let gesture = tree.state.downcast_mut::<Gesture>();
+        let now = match event {
+            event::Event::Window(window::Event::RedrawRequested(now)) => *now,
+            _ => Instant::now(),
+        };
+        let is_press = matches!(
+            event,
+            event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | event::Event::Touch(touch::Event::FingerPressed { .. })
+        );
+        if is_press && self.dragged.is_none() && matches!(gesture, Gesture::Dragging(_)) {
+            // The end of the last drag was never reported.
+            *gesture = Gesture::None;
+        }
 
-        state.dragging_state = {
-            match mem::take(&mut state.dragging_state) {
-                DraggingState::Dragging(applet) => match &event {
-                    event::Event::Dnd(DndEvent::Source(source_event)) => match source_event {
-                        SourceEvent::Cancelled => {
-                            shell.capture_event();
-                            if let Some(on_cancel) = self.on_cancel.clone() {
-                                shell.publish(on_cancel);
-                            }
-                            DraggingState::None
-                        }
-                        SourceEvent::Finished => {
-                            shell.capture_event();
-                            DraggingState::None
-                        }
-                        _ => DraggingState::Dragging(applet),
-                    },
-                    _ => DraggingState::Dragging(applet),
-                },
-                DraggingState::None => {
-                    // if no dragging state, listen for press events
-                    match &event {
-                        event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                        | event::Event::Touch(touch::Event::FingerPressed { .. })
-                            if cursor_position.is_over(layout.bounds()) =>
-                        {
-                            shell.capture_event();
-
-                            DraggingState::Pressed(cursor_position.position().unwrap_or_default())
-                        }
-                        _ => DraggingState::None,
+        *gesture = match mem::take(gesture) {
+            Gesture::None => {
+                let row = cursor_position
+                    .position()
+                    .filter(|_| is_press)
+                    .and_then(|p| {
+                        let (_, row) = self.applet_at(&self.places(layout)?, p)?;
+                        Some((p, row))
+                    });
+                match (event, row) {
+                    (
+                        event::Event::Touch(touch::Event::FingerPressed { id, .. }),
+                        Some((position, row)),
+                    ) => {
+                        let is_handle = position.x < row.x + HANDLE_WIDTH;
+                        let hold = touch::Hold::new(*id, position, is_handle, now);
+                        shell.capture_event();
+                        shell.request_redraw_at(hold.deadline());
+                        Gesture::Held(hold)
                     }
-                }
-                DraggingState::Pressed(start) => {
-                    // if dragging state is pressed, listen for motion events or release events
-                    match &event {
-                        event::Event::Mouse(mouse::Event::CursorMoved { .. })
-                        | event::Event::Touch(touch::Event::FingerMoved { .. }) => {
-                            let pos = cursor_position.position().unwrap_or_default();
-                            let d_y = pos.y - start.y;
-                            let d_x = pos.x - start.x;
-                            let distance_squared = d_y * d_y + d_x * d_x;
-
-                            if distance_squared > DRAG_START_DISTANCE_SQUARED {
-                                if let Some((_, applet)) =
-                                    self.info.iter().enumerate().find(|(i, _)| {
-                                        start.y
-                                            < layout.bounds().y
-                                                + (*i + 1) as f32 * (height + space_xxs as f32)
-                                    })
-                                {
-                                    let applet = applet.clone().into_owned();
-                                    state.dragging_state = DraggingState::Dragging(applet.clone());
-
-                                    state.layout = Some(layout.bounds().size());
-                                    shell.publish((self.on_create_dnd_source.as_ref())(
-                                        applet.clone(),
-                                    ));
-
-                                    let p = applet.path.to_path_buf();
-                                    iced::core::clipboard::start_dnd::<
-                                        cosmic::Theme,
-                                        cosmic::Renderer,
-                                    >(
-                                        clipboard,
-                                        false,
-                                        Some(iced::core::clipboard::DndSource::Widget(
-                                            self.id.clone(),
-                                        )),
-                                        Some(IconSurface::new(
-                                            dnd_icon(applet.clone(), &layout).into(),
-                                            iced::core::widget::tree::State::new(state.clone()),
-                                            iced::core::Vector::new(0.0, 0.0),
-                                        )),
-                                        Box::new(AppletString(p.clone())),
-                                        DndAction::Move,
-                                    );
-                                    shell.capture_event();
-
-                                    let reordered = self
-                                        .info
-                                        .iter()
-                                        .filter(|a| {
-                                            applet != **a
-                                        })
-                                        .cloned()
-                                        .map(pages::desktop::panel::applets_inner::Applet::into_owned)
-                                        .collect();
-                                    shell.publish((self.on_reorder.as_ref())(reordered));
-                                    DraggingState::Dragging(applet.clone().into_owned())
-                                } else {
-                                    DraggingState::Pressed(start)
-                                }
-                            } else {
-                                DraggingState::Pressed(start)
-                            }
-                        }
-                        event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                        | event::Event::Touch(
-                            touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
-                        ) => {
-                            shell.capture_event();
-                            DraggingState::None
-                        }
-                        _ => DraggingState::Pressed(start),
+                    (_, Some((position, _))) => {
+                        shell.capture_event();
+                        Gesture::Pressed(position)
                     }
+                    _ => Gesture::None,
                 }
             }
-        };
+            Gesture::Pressed(start) => match event {
+                event::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let position = cursor_position.position().unwrap_or(start);
+                    let (x, y) = (position.x - start.x, position.y - start.y);
 
-        state.dnd_offer = match mem::take(&mut state.dnd_offer) {
-            DndOfferState::None => match &event {
-                event::Event::Dnd(dnd_event) => match dnd_event {
-                    DndEvent::Offer(rectangle, OfferEvent::Enter { x, y, .. })
-                        if *rectangle == Some(self.get_drag_id()) =>
-                    {
-                        if let Some(data) = self.active_applet_offer.clone() {
-                            let reordered_list = self.get_reordered(
-                                &layout,
-                                Point {
-                                    x: *x as f32,
-                                    y: *y as f32,
-                                },
-                                data,
-                            );
-                            if reordered_list != self.info {
-                                shell.publish((self.on_reorder.as_ref())(
-                                    reordered_list
-                                        .into_iter()
-                                        .map(pages::desktop::panel::applets_inner::Applet::into_owned)
-                                        .collect(),
-                                ));
-                            }
-                        }
-                        DndOfferState::HandlingOffer
+                    if x * x + y * y > DRAG_START_DISTANCE_SQUARED {
+                        shell.capture_event();
+                        self.lift(layout, start, clipboard, shell)
+                    } else {
+                        Gesture::Pressed(start)
                     }
-                    _ => DndOfferState::None,
-                },
-                _ => DndOfferState::None,
+                }
+                event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    shell.capture_event();
+                    Gesture::None
+                }
+                _ => Gesture::Pressed(start),
             },
-            DndOfferState::HandlingOffer => match &event {
-                event::Event::Dnd(dnd_event) => match dnd_event {
-                    DndEvent::Offer(rectangle, OfferEvent::Motion { x, y })
-                        if *rectangle == Some(self.get_drag_id()) =>
-                    {
-                        if let Some(data) = self.active_applet_offer.clone() {
-                            let reordered_list = self.get_reordered(
-                                &layout,
-                                Point {
-                                    x: *x as f32,
-                                    y: *y as f32,
-                                },
-                                data,
-                            );
-                            if reordered_list != self.info {
-                                shell.publish((self.on_reorder.as_ref())(
-                                    reordered_list
-                                        .into_iter()
-                                        .map(pages::desktop::panel::applets_inner::Applet::into_owned)
-                                        .collect(),
-                                ));
+            Gesture::Held(hold) => {
+                // In the coordinates of the list, like the start.
+                let local = match (event, cursor_position.position()) {
+                    (event::Event::Touch(touch::Event::FingerMoved { id, .. }), Some(position)) => {
+                        Some(touch::Event::FingerMoved { id: *id, position })
+                    }
+                    (event::Event::Touch(event), _) => Some(*event),
+                    _ => None,
+                };
+                match hold.follow(local.as_ref(), now) {
+                    touch::Held::Waiting => {
+                        shell.request_redraw_at(hold.deadline());
+                        Gesture::Held(hold)
+                    }
+                    touch::Held::PickedUp => {
+                        shell.capture_event();
+                        self.lift(layout, hold.start(), clipboard, shell)
+                    }
+                    touch::Held::LetGo => Gesture::None,
+                }
+            }
+            Gesture::Dragging(mut dragging) => match event {
+                event::Event::Dnd(DndEvent::Source(SourceEvent::Finished)) => {
+                    shell.publish(Message::Drop);
+                    Gesture::None
+                }
+                event::Event::Dnd(DndEvent::Source(SourceEvent::Cancelled)) => {
+                    // A very quick drop may come before the offer was answered.
+                    shell.publish(if dragging.is_dropped {
+                        Message::Drop
+                    } else {
+                        Message::Cancel
+                    });
+                    Gesture::None
+                }
+                event::Event::Dnd(DndEvent::Offer(_, offer)) => {
+                    match offer {
+                        OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y }
+                            if !dragging.is_dropped =>
+                        {
+                            let position = Point::new(*x as f32, *y as f32);
+                            dragging.is_offered = true;
+                            dragging.is_over = self.drag_to(layout, position, shell);
+                        }
+                        // Leaving follows a drop as well.
+                        OfferEvent::Leave if !dragging.is_dropped => {
+                            dragging.is_over = false;
+                            if !self.is_home {
+                                shell.publish(Message::PutBack);
                             }
                         }
-                        DndOfferState::HandlingOffer
-                    }
-                    DndEvent::Offer(
-                        rectangle,
-                        OfferEvent::LeaveDestination | OfferEvent::Leave,
-                    ) if *rectangle == Some(self.get_drag_id()) => {
-                        let reordered = self
-                            .info
-                            .iter()
-                            .filter(|a| {
-                                !self
-                                    .active_applet_offer
-                                    .as_ref()
-                                    .is_some_and(|offer| offer == *a)
-                            })
-                            .cloned()
-                            .map(pages::desktop::panel::applets_inner::Applet::into_owned)
-                            .collect();
-                        shell.publish((self.on_reorder.as_ref())(reordered));
-
-                        DndOfferState::None
-                    }
-                    DndEvent::Offer(rectangle, OfferEvent::Data { .. })
-                        if *rectangle == Some(self.get_drag_id()) =>
-                    {
-                        if let Some(on_finish) = self.on_finish.clone() {
-                            shell.publish(on_finish);
+                        OfferEvent::Drop => {
+                            dragging.is_dropped = dragging.is_over;
+                            dragging.end_by(now + DROP_TIMEOUT, shell);
                         }
-
-                        DndOfferState::None
+                        OfferEvent::Data { .. } => shell.publish(Message::Drop),
+                        _ => {}
                     }
-                    _ => DndOfferState::HandlingOffer,
+                    Gesture::Dragging(dragging)
+                }
+                // The list must not scroll with this finger.
+                event::Event::Touch(touch::Event::FingerMoved { .. }) => {
+                    shell.capture_event();
+                    Gesture::Dragging(dragging)
+                }
+                event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | event::Event::Touch(
+                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
+                ) => {
+                    if dragging.is_offered {
+                        dragging.end_by(now + DROP_TIMEOUT, shell);
+                        Gesture::Dragging(dragging)
+                    } else {
+                        // It never moved, or the compositor refused the drag.
+                        shell.publish(Message::Cancel);
+                        Gesture::None
+                    }
+                }
+                event::Event::Window(window::Event::RedrawRequested(_)) => match dragging.end {
+                    Some(end) if end <= now => {
+                        shell.publish(Message::Drop);
+                        Gesture::None
+                    }
+                    Some(end) => {
+                        shell.request_redraw_at(end);
+                        Gesture::Dragging(dragging)
+                    }
+                    None => Gesture::Dragging(dragging),
                 },
-                _ => DndOfferState::HandlingOffer,
+                _ => Gesture::Dragging(dragging),
             },
         };
     }
@@ -1213,10 +1253,12 @@ where
             renderer,
         ) {
             mouse::Interaction::Idle => {
-                let state = state.state.downcast_ref::<ReorderWidgetState>();
-                if matches!(state.dragging_state, DraggingState::Dragging(_)) {
+                if matches!(state.state.downcast_ref::<Gesture>(), Gesture::Dragging(_)) {
                     mouse::Interaction::Grabbing
-                } else if cursor_position.is_over(layout.bounds()) {
+                } else if cursor_position.position().is_some_and(|position| {
+                    self.places(layout)
+                        .is_some_and(|places| self.applet_at(&places, position).is_some())
+                }) {
                     mouse::Interaction::Grab
                 } else {
                     mouse::Interaction::default()
@@ -1227,11 +1269,7 @@ where
     }
 
     fn id(&self) -> Option<Id> {
-        Some(self.id.clone())
-    }
-
-    fn set_id(&mut self, id: Id) {
-        self.id = id;
+        Some(REORDER_ID.clone())
     }
 
     fn drag_destinations(
@@ -1246,7 +1284,7 @@ where
             y,
             width,
             height,
-        } = layout.bounds();
+        } = drop_area(layout.bounds());
         dnd_rectangles.push(DndDestinationRectangle {
             id: self.get_drag_id(),
             rectangle: cosmic::iced::clipboard::dnd::Rectangle {
@@ -1285,43 +1323,195 @@ impl AsMimeTypes for AppletString {
 #[derive(Debug, Clone)]
 pub struct AppletString(PathBuf);
 
+/// What the pointer or a finger does with the list.
 #[derive(Debug, Default, Clone)]
-pub enum DraggingState {
+enum Gesture {
     #[default]
-    /// No ongoing drag or press
     None,
-    /// A draggable item was being pressed at the recorded point
+    /// The mouse button is down since this position.
     Pressed(Point),
-    /// An item is being dragged
-    Dragging(Applet<'static>),
+    /// A finger is down.
+    Held(touch::Hold),
+    Dragging(Dragging),
 }
 
+/// An applet is dragged. The compositor has the pointer or the finger until the drop.
 #[derive(Debug, Default, Clone)]
-pub(crate) enum DndOfferState {
-    #[default]
-    None,
-    HandlingOffer,
+struct Dragging {
+    /// The compositor accepted the drag and reports its position.
+    is_offered: bool,
+    is_over: bool,
+    /// It was dropped on the lists.
+    is_dropped: bool,
+    /// The drag is over by then, even if nobody says so.
+    end: Option<Instant>,
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct ReorderWidgetState {
-    dragging_state: DraggingState,
-    dnd_offer: DndOfferState,
-    layout: Option<Size>,
-}
-
-impl ReorderWidgetState {
-    pub(crate) fn new() -> ReorderWidgetState {
-        ReorderWidgetState::default()
+impl Dragging {
+    fn end_by(&mut self, end: Instant, shell: &mut Shell<'_, Message>) {
+        self.end.get_or_insert(end);
+        shell.request_redraw_at(end);
     }
 }
 
-impl<'a, Message: 'static + Clone> From<AppletReorderList<'a, Message>> for Element<'a, Message> {
-    fn from(applet_reorder_list: AppletReorderList<'a, Message>) -> Self {
+impl<'a> From<AppletReorderList<'a>> for Element<'a, Message> {
+    fn from(applet_reorder_list: AppletReorderList<'a>) -> Self {
         Element::new(applet_reorder_list)
     }
 }
-#[derive(Debug, Clone)]
-pub enum State {
-    DndIcon(ReorderWidgetState),
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The panel of the tablet, with an applet that is not installed.
+    fn page() -> Page {
+        let config = CosmicPanelConfig {
+            plugins_wings: Some((
+                ids(&["Time"]),
+                ids(&["Call", "Shade", "Missing", "Tray", "Network", "Battery"]),
+            )),
+            plugins_center: None,
+            ..CosmicPanelConfig::default()
+        };
+        Page {
+            entity: page::Entity::null(),
+            available_entries: ["Time", "Call", "Shade", "Tray", "Network", "Battery"]
+                .into_iter()
+                .map(|id| Applet {
+                    id: Cow::from(id),
+                    ..Applet::default()
+                })
+                .collect(),
+            config_helper: None,
+            current_config: Some(config),
+            drag: None,
+            menu: None,
+            search: String::new(),
+            context: None,
+        }
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(ToString::to_string).collect()
+    }
+
+    fn segments(page: &Page) -> Segments {
+        Segments::of(page.current_config.as_ref().unwrap())
+    }
+
+    fn sorted(page: &Page) -> Vec<String> {
+        let mut all = segments(page).0.concat();
+        all.sort();
+        all
+    }
+
+    fn send(page: &mut Page, message: Message) {
+        drop(page.update(message));
+    }
+
+    fn slot(segment: usize, before: Option<&str>) -> Slot {
+        Slot {
+            segment,
+            before: before.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn a_drop_moves_and_a_cancel_puts_back() {
+        let mut page = page();
+        let home = segments(&page);
+
+        send(&mut page, Message::Lift("Network".into()));
+        send(&mut page, Message::Place(slot(1, None)));
+        assert_eq!(segments(&page).0[1], ids(&["Network"]));
+        send(&mut page, Message::Cancel);
+        assert_eq!(segments(&page), home);
+
+        send(&mut page, Message::Lift("Network".into()));
+        send(&mut page, Message::Place(slot(2, Some("Call"))));
+        send(&mut page, Message::Drop);
+        // What a late message says no longer counts.
+        send(&mut page, Message::Place(slot(0, None)));
+        send(&mut page, Message::Cancel);
+        assert_eq!(
+            segments(&page).0[2],
+            ids(&["Network", "Call", "Shade", "Missing", "Tray", "Battery"])
+        );
+    }
+
+    #[test]
+    fn fifty_random_drags_lose_nothing() {
+        let mut page = page();
+        let before = sorted(&page);
+        let mut seed = 7_u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+
+        for _ in 0..50 {
+            let applet = before[random(before.len())].clone();
+            send(&mut page, Message::Lift(applet));
+            for _ in 0..random(12) {
+                let next = random(before.len() + 1);
+                let slot = slot(random(3), before.get(next).map(String::as_str));
+                let message = match random(8) {
+                    0 => Message::PutBack,
+                    1 => Message::PanelConfig(Box::new(page.current_config.clone().unwrap())),
+                    _ => Message::Place(slot),
+                };
+                send(&mut page, message);
+                assert_eq!(sorted(&page), before);
+            }
+            match random(4) {
+                0 => send(&mut page, Message::Cancel),
+                // The end of the drag was not reported at all.
+                1 => {}
+                _ => send(&mut page, Message::Drop),
+            }
+            assert_eq!(sorted(&page), before);
+        }
+    }
+
+    #[test]
+    fn steps_lead_through_all_segments_and_back() {
+        let mut page = page();
+        let before = sorted(&page);
+        let mut step = |down: usize| {
+            let shown = segments(&page).0.map(|list| {
+                list.into_iter()
+                    .filter(|id| id != "Missing")
+                    .map(|id| Applet {
+                        id: Cow::from(id),
+                        ..Applet::default()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let (segment, index) = shown
+                .iter()
+                .enumerate()
+                .find_map(|(i, list)| Some((i, list.iter().position(|a| a.id == "Time")?)))
+                .unwrap();
+            let Some(slot) = steps(&shown, segment, index)[down].clone() else {
+                return false;
+            };
+            send(&mut page, Message::Move("Time".into(), slot));
+            assert_eq!(sorted(&page), before);
+            true
+        };
+
+        assert!(!step(0));
+        let mut count = 0;
+        while step(1) {
+            count += 1;
+        }
+        // The center, before the first of the end, and past the other five.
+        assert_eq!(count, 7);
+        for _ in 0..count {
+            assert!(step(0));
+        }
+        assert!(!step(0));
+        assert_eq!(segments(&page).0[0], ids(&["Time"]));
+    }
 }

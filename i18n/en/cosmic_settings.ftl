@@ -494,6 +494,9 @@ panel-top = Top
 search-applets = Search applets...
 small = Small
 start-segment = Start segment
+move-to-start-segment = Move to start segment
+move-to-center-segment = Move to center segment
+move-to-end-segment = Move to end segment
 
 panel-appearance = Appearance
     .match = Match desktop

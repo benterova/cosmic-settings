@@ -34,7 +34,8 @@ impl Default for Page {
                 .collect(),
                 config_helper,
                 current_config,
-                reorder_widget_state: None,
+                drag: None,
+                menu: None,
                 search: String::new(),
                 context: None,
             },
@@ -104,6 +105,11 @@ impl page::Page<crate::pages::Message> for Page {
             },
             crate::pages::Message::CloseContextDrawer,
         ))
+    }
+
+    fn on_leave(&mut self) -> Task<crate::pages::Message> {
+        self.inner.leave();
+        Task::none()
     }
 
     fn set_id(&mut self, entity: cosmic_settings_page::Entity) {
