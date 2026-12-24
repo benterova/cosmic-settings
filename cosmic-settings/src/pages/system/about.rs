@@ -1,13 +1,15 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::iced::Alignment;
+use cosmic::iced::{Alignment, Length};
 use cosmic_settings_page::{self as page, Section, section};
 
 use super::info::Info;
-use cosmic::widget::{editable_input, list_column, settings, text};
+use cosmic::widget::{column, editable_input, icon, list_column, settings, text};
 use cosmic::{Apply, Task};
 use slotmap::SlotMap;
+
+const LOGO_SIZE: u16 = 112;
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -17,6 +19,14 @@ pub enum Message {
     HostnameSubmit,
     HostnameSuccess(String),
     Info(Box<Info>),
+    Logo(Option<Logo>),
+}
+
+/// The logo of the operating system, and its name.
+#[derive(Clone, Debug)]
+pub struct Logo {
+    icon: icon::Handle,
+    name: String,
 }
 
 impl From<Message> for crate::app::Message {
@@ -37,6 +47,7 @@ pub struct Page {
     editing_device_name: bool,
     hostname_input: String,
     info: Info,
+    logo: Option<Logo>,
     on_enter_handle: Option<cosmic::iced::task::Handle>,
 }
 
@@ -52,6 +63,7 @@ impl page::Page<crate::pages::Message> for Page {
         sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
     ) -> Option<page::Content> {
         Some(vec![
+            sections.insert(logo()),
             sections.insert(device()),
             sections.insert(hardware()),
             sections.insert(os()),
@@ -65,11 +77,16 @@ impl page::Page<crate::pages::Message> for Page {
     }
 
     fn on_enter(&mut self) -> Task<crate::pages::Message> {
-        let (task, handle) = Task::future(async move {
+        // The logo does not wait for the slower queries about the hardware.
+        let logo = Task::future(async move {
+            let logo = tokio::task::spawn_blocking(load_logo).await;
+            crate::pages::Message::About(Message::Logo(logo.ok().flatten()))
+        });
+        let info = Task::future(async move {
             let info = Info::load().await;
             crate::pages::Message::About(Message::Info(Box::new(info)))
-        })
-        .abortable();
+        });
+        let (task, handle) = Task::batch([logo, info]).abortable();
 
         self.on_enter_handle = Some(handle);
         task
@@ -100,6 +117,10 @@ impl Page {
             Message::Info(info) => {
                 self.info = *info;
                 self.hostname_input = self.info.device_name.clone();
+            }
+
+            Message::Logo(logo) => {
+                self.logo = logo;
             }
 
             Message::Error(_why) => {
@@ -160,6 +181,60 @@ async fn set_hostname_impl(hostname: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to set static hostname: {}", e))?;
 
     Ok(())
+}
+
+/// Finds the logo that `/etc/os-release` names. This reads files.
+fn load_logo() -> Option<Logo> {
+    let os_release = std::fs::read_to_string("/etc/os-release").ok()?;
+    let name = os_release_value(&os_release, "LOGO")?;
+    let path = icon::from_name(name)
+        .size(LOGO_SIZE)
+        .prefer_svg(true)
+        .fallback(None)
+        .path()?;
+
+    let icon = if path.extension().is_some_and(|extension| extension == "svg") {
+        icon::from_svg_bytes(std::fs::read(path).ok()?)
+    } else {
+        icon::from_path(path)
+    };
+
+    Some(Logo {
+        icon,
+        name: os_release_value(&os_release, "PRETTY_NAME").unwrap_or_default(),
+    })
+}
+
+/// Returns a value of an os-release file that is not empty, without its quotes.
+fn os_release_value(content: &str, key: &str) -> Option<String> {
+    let value = content
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))?
+        .trim()
+        .trim_matches(['"', '\'']);
+
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn logo() -> Section<crate::pages::Message> {
+    Section::default()
+        .search_ignore()
+        .show_while::<Page>(|page| page.logo.is_some())
+        .view::<Page>(|_binder, page, _section| {
+            let Some(logo) = page.logo.as_ref() else {
+                return column::with_capacity(0).into();
+            };
+            let spacing = cosmic::theme::spacing();
+
+            column::with_capacity(2)
+                .push(icon::icon(logo.icon.clone()).size(LOGO_SIZE))
+                .push(text::title3(&logo.name))
+                .spacing(spacing.space_s)
+                .padding([spacing.space_xs, 0])
+                .align_x(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+        })
 }
 
 fn device() -> Section<crate::pages::Message> {
@@ -307,3 +382,18 @@ fn os() -> Section<crate::pages::Message> {
 //         .resource::<Page>()
 //         .expect("missing system->about page")
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::os_release_value;
+
+    #[test]
+    fn os_release_values() {
+        let content = "PRETTY_NAME=\"eyahOS 1\"\nLOGO=eyahos\nEMPTY=\n";
+        let value = |key| os_release_value(content, key);
+        assert_eq!(value("PRETTY_NAME").as_deref(), Some("eyahOS 1"));
+        assert_eq!(value("LOGO").as_deref(), Some("eyahos"));
+        assert_eq!(value("EMPTY"), None);
+        assert_eq!(value("NAME"), None);
+    }
+}
