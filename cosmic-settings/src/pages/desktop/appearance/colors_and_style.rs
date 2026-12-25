@@ -47,7 +47,7 @@ pub fn section() -> Section<crate::pages::Message> {
                                 Some(24),
                             )
                             .width(Length::Fixed(48.0))
-                            .height(Length::Fixed(24.0)),
+                            .height(Length::Fixed(cosmic::config::touch_size(24.0, 44.0))),
                     ),
                 );
             }
