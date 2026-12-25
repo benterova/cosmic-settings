@@ -253,6 +253,8 @@ bluetooth = Bluetooth
     .disabled = The Bluetooth service is disabled
     .inactive = The Bluetooth service is not active
     .unknown = The Bluetooth service could not be activated. Is BlueZ installed?
+    .scan = Scan
+    .scan-paused = The search for devices has stopped
 
 bluetooth-paired = Previously connected devices
     .connect = Connect

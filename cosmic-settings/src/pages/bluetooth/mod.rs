@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use cosmic::iced::core::text::Wrapping;
-use cosmic::iced::{Alignment, Length, color};
+use cosmic::iced::{Alignment, Length, Subscription, color, event, keyboard, mouse, touch, window};
 use cosmic::widget::space::horizontal as horizontal_space;
 use cosmic::widget::{self, settings, text};
 use cosmic::{Apply, Element, Task, theme};
@@ -13,7 +13,7 @@ use futures::{SinkExt, StreamExt};
 use slotmap::SlotMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::OwnedObjectPath;
 
 #[cfg(test)]
@@ -21,6 +21,47 @@ use crate::service_manager::MockServiceManager;
 use crate::service_manager::ServiceManagerHandle;
 
 static BLUETOOTH_PAGE_LABEL: LazyLock<String> = LazyLock::new(|| fl!("bluetooth"));
+
+/// The search for devices stops after this time without input.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// The search stops when another window had the focus for this long.
+const UNFOCUSED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Decides when the search for devices has to stop, as it uses much power.
+struct ScanTimer {
+    last_input: Instant,
+    unfocused: Option<Instant>,
+    /// Only the last timer that was started counts.
+    generation: u64,
+}
+
+impl Default for ScanTimer {
+    fn default() -> Self {
+        Self {
+            last_input: Instant::now(),
+            unfocused: None,
+            generation: 0,
+        }
+    }
+}
+
+impl ScanTimer {
+    fn deadline(&self) -> Instant {
+        let idle = self.last_input + IDLE_TIMEOUT;
+        self.unfocused
+            .map_or(idle, |since| idle.min(since + UNFOCUSED_TIMEOUT))
+    }
+
+    /// Starts a timer that replaces the one before.
+    fn start(&mut self, end: Instant) -> Task<Message> {
+        self.generation += 1;
+        let generation = self.generation;
+        cosmic::task::future(async move {
+            tokio::time::sleep_until(end.into()).await;
+            Message::ScanTimer(generation)
+        })
+    }
+}
 
 enum Dialog {
     RequestConfirmation {
@@ -51,10 +92,13 @@ pub struct Model {
     devices: HashMap<OwnedObjectPath, Device>,
     popup_device: Option<OwnedObjectPath>,
     popup_setting: bool,
+    /// The search for devices was stopped to save power.
+    scan_paused: bool,
 }
 
 impl Model {
     pub fn clear(&mut self) {
+        self.scan_paused = false;
         self.adapters.clear();
         self.selected_adapter = None;
         self.devices.clear();
@@ -105,7 +149,8 @@ impl Model {
 
         self.update_status();
 
-        if let Some((path, existing)) = self.get_selected_adapter_mut()
+        if !self.scan_paused
+            && let Some((path, existing)) = self.get_selected_adapter_mut()
             && existing.enabled == Active::Enabled
             && existing.scanning == Active::Disabled
         {
@@ -161,6 +206,7 @@ pub struct Page {
     connection: Option<zbus::Connection>,
     dialog: Option<Dialog>,
     heading: String,
+    scan_timer: ScanTimer,
 
     // Set to true when the org.bluez dbus service is unknown.
     bluez_service_unknown: bool,
@@ -205,18 +251,46 @@ impl page::Page<crate::pages::Message> for Page {
     }
 
     fn on_enter(&mut self) -> cosmic::Task<crate::pages::Message> {
+        self.model.scan_paused = false;
+        self.scan_timer.last_input = Instant::now();
+        self.scan_timer.unfocused = None;
+        let deadline = self.scan_timer.deadline();
+        let timer = self.scan_timer.start(deadline);
+
         // TODO start stream for new device
-        cosmic::task::future(async move {
+        let connect = cosmic::task::future(async move {
             match zbus::Connection::system().await {
                 Ok(connection) => Message::DBusConnect(connection),
                 Err(why) => Message::DBusConnectFailed(why),
             }
         })
-        .chain(cosmic::Task::done(Message::SelectAdapter(None).into()))
+        .chain(cosmic::Task::done(Message::SelectAdapter(None).into()));
+
+        Task::batch([connect, timer.map(Into::into)])
+    }
+
+    fn subscription(&self, _core: &cosmic::Core) -> Subscription<crate::pages::Message> {
+        event::listen_with(|event, _status, _id| {
+            let message = match event {
+                cosmic::iced::Event::Window(window::Event::Focused) => Message::Focused(true),
+                cosmic::iced::Event::Window(window::Event::Unfocused) => Message::Focused(false),
+                cosmic::iced::Event::Touch(touch::Event::FingerPressed { .. })
+                | cosmic::iced::Event::Mouse(
+                    mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. },
+                )
+                | cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+                    Message::Input
+                }
+                _ => return None,
+            };
+            Some(message.into())
+        })
     }
 
     fn on_leave(&mut self) -> Task<crate::pages::Message> {
         let mut task = Task::none();
+        // A timer that is still running has no effect.
+        self.scan_timer.generation += 1;
 
         if let Some(cancel) = self.subscription.take() {
             _ = cancel.send(());
@@ -391,7 +465,10 @@ pub enum Message {
     DBusConnect(zbus::Connection),
     DBusConnectFailed(zbus::Error),
     DisconnectDevice(OwnedObjectPath),
+    Focused(bool),
     ForgetDevice(OwnedObjectPath),
+    /// The user did something.
+    Input,
     PinCancel,
     PinConfirm,
     PopupDevice(Option<OwnedObjectPath>),
@@ -400,6 +477,8 @@ pub enum Message {
     RenameDeviceInput(String),
     RenameDeviceConfirm,
     RenameDeviceCancel,
+    Scan,
+    ScanTimer(u64),
     SelectAdapter(Option<OwnedObjectPath>),
     ServiceActivate,
     ServiceEnable,
@@ -460,6 +539,53 @@ impl Page {
                     .join(", ")
             )
         };
+    }
+
+    /// The search must not stop while a device is being paired or connected.
+    fn is_pairing(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(
+                Dialog::RequestConfirmation { .. }
+                    | Dialog::DisplayPasskey { .. }
+                    | Dialog::DisplayPinCode { .. }
+            )
+        ) || self
+            .model
+            .devices
+            .values()
+            .any(|device| device.enabled == Active::Enabling)
+    }
+
+    fn pause_scan(&mut self) -> Task<crate::Message> {
+        self.model.scan_paused = true;
+        let Some(connection) = self.connection.clone() else {
+            return Task::none();
+        };
+        let adapters: Vec<_> = self.model.adapters.keys().cloned().collect();
+        Task::future(async move {
+            for path in adapters {
+                stop_discovery(connection.clone(), path).await;
+            }
+        })
+        .discard()
+    }
+
+    fn resume_scan(&mut self) -> Task<crate::Message> {
+        self.model.scan_paused = false;
+        self.scan_timer.last_input = Instant::now();
+        let deadline = self.scan_timer.deadline();
+        let mut tasks = vec![self.scan_timer.start(deadline).map(Into::into)];
+
+        if let Some(connection) = self.connection.clone()
+            && let Some((path, adapter)) = self.model.get_selected_adapter_mut()
+            && adapter.enabled == Active::Enabled
+        {
+            adapter.scanning = Active::Enabling;
+            tasks.push(cosmic::task::future(start_discovery(connection, path)));
+        }
+
+        Task::batch(tasks)
     }
 
     pub fn update(&mut self, message: Message) -> cosmic::Task<crate::Message> {
@@ -697,7 +823,56 @@ impl Page {
                 }
             }
 
+            Message::Input => {
+                self.scan_timer.last_input = Instant::now();
+            }
+
+            Message::Focused(true) => {
+                self.scan_timer.unfocused = None;
+                if self.model.scan_paused {
+                    return self.resume_scan();
+                }
+            }
+
+            Message::Focused(false) => {
+                self.scan_timer.unfocused = Some(Instant::now());
+                if !self.model.scan_paused {
+                    let deadline = self.scan_timer.deadline();
+                    return self.scan_timer.start(deadline).map(Into::into);
+                }
+            }
+
+            Message::Scan => return self.resume_scan(),
+
+            Message::ScanTimer(generation) => {
+                if generation != self.scan_timer.generation || self.model.scan_paused {
+                    return Task::none();
+                }
+                let now = Instant::now();
+                let deadline = self.scan_timer.deadline();
+                if deadline > now {
+                    return self.scan_timer.start(deadline).map(Into::into);
+                }
+                if self.is_pairing() {
+                    return self
+                        .scan_timer
+                        .start(now + UNFOCUSED_TIMEOUT)
+                        .map(Into::into);
+                }
+                return self.pause_scan();
+            }
+
             Message::SetActive(active) => {
+                if active && self.model.scan_paused {
+                    // The search starts when the adapter reports that it is on.
+                    self.model.scan_paused = false;
+                    let deadline = self.scan_timer.deadline();
+                    let timer = self.scan_timer.start(deadline);
+                    return Task::batch([
+                        timer.map(Into::into),
+                        self.update(Message::SetActive(true)),
+                    ]);
+                }
                 if let Some(connection) = self.connection.clone() {
                     if let Some((path, adapter)) = self.model.get_selected_adapter_mut() {
                         adapter.enabled = if active {
@@ -820,12 +995,16 @@ impl Page {
                 };
 
                 let connection = connection.clone();
+                let scan_paused = self.model.scan_paused;
                 if let Some((path, adapter)) = self.model.get_selected_adapter_mut() {
                     let mut fut: Vec<Task<Message>> = vec![cosmic::task::future(get_devices(
                         connection.clone(),
                         path.clone(),
                     ))];
-                    if adapter.enabled == Active::Enabled && adapter.scanning == Active::Disabled {
+                    if !scan_paused
+                        && adapter.enabled == Active::Enabled
+                        && adapter.scanning == Active::Disabled
+                    {
                         fut.push(cosmic::task::future(start_discovery(
                             connection,
                             path.clone(),
@@ -969,6 +1148,8 @@ impl Page {
 fn status() -> Section<crate::pages::Message> {
     crate::slab!(descriptions {
         bluetooth = fl!("bluetooth");
+        scan = fl!("bluetooth", "scan");
+        scan_paused = fl!("bluetooth", "scan-paused");
     });
 
     Section::default()
@@ -1010,16 +1191,24 @@ fn status() -> Section<crate::pages::Message> {
                 .map_or(page.model.active, |(_, adapter)| adapter.enabled);
 
             let mut bluetooth_toggle = settings::item::builder(&descriptions[bluetooth]);
-            if matches!(status, Active::Enabling | Active::Enabled) {
+            // The system is only visible to others during the search.
+            if matches!(status, Active::Enabling | Active::Enabled) && !page.model.scan_paused {
                 bluetooth_toggle = bluetooth_toggle.description(&page.heading);
             }
 
-            widget::list_column()
-                .add(bluetooth_toggle.toggler(
-                    matches!(status, Active::Enabling | Active::Enabled),
-                    |active| Message::SetActive(active).into(),
-                ))
-                .apply(Element::from)
+            let mut list = widget::list_column().add(bluetooth_toggle.toggler(
+                matches!(status, Active::Enabling | Active::Enabled),
+                |active| Message::SetActive(active).into(),
+            ));
+            if page.model.scan_paused
+                && page.model.selected_adapter.is_some()
+                && status == Active::Enabled
+            {
+                list = list.add(settings::item::builder(&descriptions[scan_paused]).control(
+                    widget::button::standard(&descriptions[scan]).on_press(Message::Scan.into()),
+                ));
+            }
+            list.apply(Element::from)
         })
 }
 
@@ -1354,6 +1543,78 @@ mod tests {
         let _task = page.update(Message::BluetoothEvent(Event::DBusServiceUnknown));
 
         assert!(!page.bluez_service_unknown);
+    }
+
+    #[test]
+    fn scan_stops_after_the_first_timeout() {
+        let now = Instant::now();
+        let mut timer = ScanTimer {
+            last_input: now,
+            ..ScanTimer::default()
+        };
+        assert_eq!(timer.deadline(), now + IDLE_TIMEOUT);
+
+        timer.unfocused = Some(now + Duration::from_secs(5));
+        assert_eq!(
+            timer.deadline(),
+            now + Duration::from_secs(5) + UNFOCUSED_TIMEOUT
+        );
+
+        timer.unfocused = Some(now + IDLE_TIMEOUT);
+        assert_eq!(timer.deadline(), now + IDLE_TIMEOUT);
+    }
+
+    /// Makes the current timer of the page end after a long time without input.
+    fn end_scan_timer(page: &mut Page) {
+        page.scan_timer.last_input = Instant::now()
+            .checked_sub(IDLE_TIMEOUT)
+            .expect("the system runs for longer");
+        let generation = page.scan_timer.generation;
+        let _task = page.update(Message::ScanTimer(generation));
+    }
+
+    #[tokio::test]
+    async fn scan_pauses_when_idle_and_resumes_on_request() {
+        let mut page = Page::default();
+        let _task = page.on_enter();
+
+        // The timer ends, but there was input since it was started.
+        let generation = page.scan_timer.generation;
+        let _task = page.update(Message::ScanTimer(generation));
+        assert!(!page.model.scan_paused);
+
+        end_scan_timer(&mut page);
+        assert!(page.model.scan_paused);
+        let _task = page.update(Message::Scan);
+        assert!(!page.model.scan_paused);
+
+        end_scan_timer(&mut page);
+        assert!(page.model.scan_paused);
+        let _task = page.update(Message::Focused(true));
+        assert!(!page.model.scan_paused);
+
+        end_scan_timer(&mut page);
+        let _task = page.update(Message::SetActive(true));
+        assert!(!page.model.scan_paused);
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_pause_during_pairing_or_for_an_old_timer() {
+        let mut page = Page::default();
+        let _task = page.on_enter();
+        page.dialog = Some(Dialog::DisplayPinCode {
+            device: String::new(),
+            pincode: String::new(),
+        });
+        end_scan_timer(&mut page);
+        assert!(!page.model.scan_paused);
+
+        page.dialog = None;
+        let old = page.scan_timer.generation;
+        let _task = page.update(Message::Focused(false));
+        page.scan_timer.last_input = Instant::now().checked_sub(IDLE_TIMEOUT).unwrap();
+        let _task = page.update(Message::ScanTimer(old));
+        assert!(!page.model.scan_paused);
     }
 
     #[tokio::test]
