@@ -1,0 +1,17 @@
+# Takes the toolkit from the eyahOS fork. Cargo.lock names the exact revision.
+[source.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+replace-with = "eyahos-libcosmic"
+
+[source.eyahos-libcosmic]
+git = "https://github.com/benterova/libcosmic"
+branch = "eyahos-settings"
+
+[source.smithay-clipboard]
+git = "https://github.com/pop-os/smithay-clipboard"
+tag = "sctk-0.20"
+replace-with = "eyahos-smithay-clipboard"
+
+[source.eyahos-smithay-clipboard]
+git = "https://github.com/benterova/smithay-clipboard"
+branch = "eyahos"
