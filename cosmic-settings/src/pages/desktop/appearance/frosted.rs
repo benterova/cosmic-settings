@@ -56,6 +56,8 @@ pub fn section() -> Section<crate::pages::Message> {
     Section::default()
         .title(fl!("style", "frosted-glass"))
         .descriptions(descriptions)
+        // The blur costs too much on a tablet: about ten passes for each frame, not one.
+        .show_while::<Page>(|_| !cosmic::config::tablet_mode())
         .view::<Page>(move |_binder, page, section| {
             let descriptions = &section.descriptions;
 

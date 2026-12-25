@@ -830,6 +830,10 @@ impl page::Page<crate::pages::Message> for Page {
         &self,
         sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
     ) -> Option<page::Content> {
+        // Tablet mode hides it, so a search must not lead to it.
+        let mut frosted = frosted::section();
+        frosted.search_ignore = cosmic::config::tablet_mode();
+
         Some(vec![
             sections.insert(mode_and_auto::section()),
             sections.insert(theme_bundles::section(
@@ -839,7 +843,7 @@ impl page::Page<crate::pages::Message> for Page {
                 cosmic_theme_bundle_config::Mode::Light,
             )),
             sections.insert(interface_density()),
-            sections.insert(frosted::section()),
+            sections.insert(frosted),
             sections.insert(window_management()),
             sections.insert(toolkit_theming()),
         ])
