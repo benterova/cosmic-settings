@@ -8,6 +8,7 @@
 //! each display through the compositor's gamma control.
 
 use super::{Message, Page};
+use cosmic::iced::Length;
 use cosmic::widget::{self, dropdown, settings};
 use cosmic::{Apply, Element};
 use cosmic_config::CosmicConfigEntry;
@@ -258,22 +259,28 @@ pub fn section() -> Section<crate::pages::Message> {
                 let temperature_value = config.clamped_temperature();
 
                 list = list
-                    .add(settings::item(
-                        &*descriptions[temperature],
-                        widget::row::with_capacity(2)
-                            .spacing(12)
-                            .align_y(cosmic::iced::Alignment::Center)
-                            .push(widget::text::body(format!("{temperature_value} K")))
-                            .push(
-                                widget::slider(
-                                    NIGHT_LIGHT_MIN_TEMPERATURE..=NIGHT_LIGHT_MAX_TEMPERATURE,
-                                    temperature_value,
-                                    |kelvin| Message::NightLight(NightLight::Temperature(kelvin)),
-                                )
-                                .step(TEMPERATURE_STEP)
-                                .width(250),
-                            ),
-                    ))
+                    .add(
+                        settings::item::builder(&*descriptions[temperature]).flex_control(
+                            widget::row::with_capacity(2)
+                                .spacing(12)
+                                .align_y(cosmic::iced::Alignment::Center)
+                                .width(Length::Fill)
+                                .push(widget::text::body(format!("{temperature_value} K")))
+                                .push(
+                                    widget::slider(
+                                        NIGHT_LIGHT_MIN_TEMPERATURE..=NIGHT_LIGHT_MAX_TEMPERATURE,
+                                        temperature_value,
+                                        |kelvin| {
+                                            Message::NightLight(NightLight::Temperature(kelvin))
+                                        },
+                                    )
+                                    .step(TEMPERATURE_STEP)
+                                    .width(Length::Fill)
+                                    .apply(widget::container)
+                                    .max_width(250),
+                                ),
+                        ),
+                    )
                     .add(settings::item(
                         &*descriptions[schedule],
                         dropdown::popup_dropdown(
