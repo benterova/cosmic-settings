@@ -628,6 +628,10 @@ mirroring = Mirroring
         *[other] displays
     }
 
+tablet-mode = Tablet mode
+    .desc = Apps fill the screen and are used with the fingers. Without it, there are windows and a panel for a mouse and keyboard.
+    .auto-rotate = Rotate automatically
+
 night-light = Night light
     .auto = Automatic (sunset to sunrise)
     .desc = Reduce blue light with warmer colors

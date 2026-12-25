@@ -28,6 +28,7 @@ use cosmic::app::context_drawer::ContextDrawer;
 use cosmic::app::{Core, Task};
 #[cfg(feature = "wayland")]
 use cosmic::cctk::{sctk::output::OutputInfo, wayland_client::protocol::wl_output::WlOutput};
+use cosmic::config::tablet_mode;
 use cosmic::iced::core::widget::operation::focusable::find_focused;
 use cosmic::iced::event::{self, PlatformSpecific};
 use cosmic::iced::{self, Length, Subscription, keyboard, window};
@@ -69,6 +70,8 @@ pub struct SettingsApp {
     /// The pages that match the search, and what matches in them.
     search_results: Vec<(page::Entity, String)>,
     context_title: Option<String>,
+    /// The navigation is in the order for a tablet
+    nav_is_tablet: bool,
 }
 
 impl SettingsApp {
@@ -230,6 +233,7 @@ impl cosmic::Application for SettingsApp {
             search_input: String::new(),
             search_results: Vec::default(),
             context_title: None,
+            nav_is_tablet: false,
         };
 
         #[cfg(feature = "page-networking")]
@@ -250,6 +254,12 @@ impl cosmic::Application for SettingsApp {
         app.insert_page::<applications::Page>();
         app.insert_page::<time::Page>();
         app.insert_page::<system::Page>();
+
+        app.order_navbar();
+        // In a narrow window, the list of pages is the first page
+        if tablet_mode() && flags.sub_command.is_none() {
+            app.core.nav_bar_toggle_condensed();
+        }
 
         let active_id = match flags.sub_command {
             Some(p) => app.subtask_to_page(&p),
@@ -386,6 +396,10 @@ impl cosmic::Application for SettingsApp {
 
                     Message::CompConfig(Box::new(update.config))
                 }),
+            // A message when tablet mode changes, so that `update` orders the navigation again
+            Subscription::run_with(tablet_mode(), |_| {
+                cosmic::iced::futures::stream::iter([Message::None])
+            }),
         ];
 
         Subscription::batch(subscriptions)
@@ -393,6 +407,15 @@ impl cosmic::Application for SettingsApp {
 
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, message: Message) -> Task<Self::Message> {
+        if self.nav_is_tablet != tablet_mode() {
+            self.order_navbar();
+            // The mode may have been switched elsewhere, such as in the shade.
+            #[cfg(feature = "page-display")]
+            if let Some(page) = self.pages.page_mut::<display::Page>() {
+                page.tablet.reload();
+            }
+        }
+
         match message {
             Message::Back(window, status) => {
                 if self.core.main_window_id() != Some(window) {
@@ -1023,6 +1046,29 @@ impl cosmic::Application for SettingsApp {
     }
 }
 
+/// The order of the pages on a tablet: what is needed most often comes first.
+const TABLET_ORDER: &[&str] = &[
+    "network-and-wireless",
+    "bluetooth",
+    "display",
+    "sound",
+    "power",
+    "input-devices",
+    "desktop",
+    "applications",
+    "accessibility",
+    "time",
+    "system",
+];
+
+/// The position of a page in the navigation on a tablet. Unknown pages come last.
+fn tablet_position(id: &str) -> usize {
+    TABLET_ORDER
+        .iter()
+        .position(|known| *known == id)
+        .unwrap_or(TABLET_ORDER.len())
+}
+
 impl SettingsApp {
     /// Activates a page.
     fn activate_page(&mut self, page: page::Entity) -> Task<crate::Message> {
@@ -1071,7 +1117,27 @@ impl SettingsApp {
         ])
     }
 
-    /// Closes what is on top, or opens the parent page. Does nothing on a page of the sidebar.
+    /// Puts the navigation in the order for a tablet, or back in the one for a desktop.
+    fn order_navbar(&mut self) {
+        self.nav_is_tablet = tablet_mode();
+
+        // The pages were inserted in the order for a desktop
+        let mut order: Vec<_> = self
+            .nav_model
+            .iter()
+            .filter_map(|id| Some((*self.nav_model.data::<page::Entity>(id)?, id)))
+            .collect();
+        order.sort();
+        if self.nav_is_tablet {
+            order.sort_by_key(|(page, _)| tablet_position(&self.pages.info[*page].id));
+        }
+        for (position, (_, id)) in order.into_iter().enumerate() {
+            self.nav_model.position_set(id, position as u16);
+        }
+    }
+
+    /// Closes what is on top, or opens the parent page. In a narrow window, a page of the sidebar
+    /// goes back to the list of pages, where it ends.
     fn go_back(&mut self) -> Task<crate::Message> {
         let close = self
             .pages
@@ -1088,7 +1154,6 @@ impl SettingsApp {
             return self.on_escape();
         }
         if self.core.is_condensed() && self.core.nav_bar_active() {
-            self.core.nav_bar_toggle_condensed();
             return Task::none();
         }
         if !matches!(close, Message::None) {
@@ -1096,7 +1161,12 @@ impl SettingsApp {
         }
         match self.pages.info[self.active_page].parent {
             Some(parent) => self.activate_page(parent),
-            None => Task::none(),
+            None => {
+                if self.core.is_condensed() {
+                    self.core.nav_bar_toggle_condensed();
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1334,5 +1404,17 @@ impl SettingsApp {
             .center_x(Length::Fill)
             .padding([0, padding, bottom_spacer, padding])
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tablet_position;
+
+    #[test]
+    fn a_tablet_starts_with_the_network_and_keeps_unknown_pages() {
+        assert_eq!(tablet_position("network-and-wireless"), 0);
+        assert!(tablet_position("display") < tablet_position("desktop"));
+        assert!(tablet_position("a new page") > tablet_position("system"));
     }
 }

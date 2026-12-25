@@ -3,6 +3,7 @@
 
 pub mod arrangement;
 pub mod night_light;
+pub mod tablet;
 
 use crate::{app, pages};
 use arrangement::Arrangement;
@@ -98,6 +99,8 @@ pub enum Message {
         randr: Arc<Result<List, cosmic_randr_shell::Error>>,
     },
     Surface(surface::Action<crate::app::Message>),
+    /// Handle tablet mode and rotation.
+    Tablet(tablet::Message),
 }
 
 impl From<Message> for app::Message {
@@ -134,6 +137,8 @@ pub struct Page {
     cache: ViewCache,
     /// Night light settings.
     night_light: night_light::State,
+    /// Tablet mode and rotation.
+    pub(crate) tablet: tablet::State,
     // context: Option<ContextDrawer>,
     display_arrangement_scrollable: widget::Id,
     /// Tracks the last pan status.
@@ -160,6 +165,7 @@ impl Default for Page {
             config: Config::default(),
             cache: ViewCache::default(),
             night_light: night_light::State::default(),
+            tablet: tablet::State::default(),
             // context: None,
             display_arrangement_scrollable: widget::Id::unique(),
             last_pan: 0.5,
@@ -204,6 +210,8 @@ impl page::Page<crate::pages::Message> for Page {
         sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
     ) -> Option<page::Content> {
         Some(vec![
+            // Tablet mode and rotation
+            sections.insert(tablet::section()),
             // Night light
             sections.insert(night_light::section()),
             // sections.insert(
@@ -233,6 +241,7 @@ impl page::Page<crate::pages::Message> for Page {
         use std::time::Duration;
 
         self.night_light.reload();
+        self.tablet.reload();
 
         self.cache.orientations = [
             fl!("orientation", "standard"),
@@ -484,6 +493,8 @@ impl page::Page<crate::pages::Message> for Page {
 impl Page {
     pub fn update(&mut self, message: Message) -> Task<app::Message> {
         match message {
+            Message::Tablet(message) => self.tablet.update(message),
+
             Message::RandrResult(result) => {
                 if let Some(Err(why)) = Arc::into_inner(result) {
                     tracing::error!(why = why.to_string(), "cosmic-randr error");
