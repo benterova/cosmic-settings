@@ -118,6 +118,8 @@ debug = true
 [patch.crates-io]
 atspi = { git = "https://github.com/wash2/atspi" }
 atspi-common = { git = "https://github.com/wash2/atspi" }
+# 1.7.0 with a fix for threads that got stuck and kept waking up.
+blocking = { git = "https://github.com/benterova/blocking", rev = "879a04b9709a5347dd528cf2d51caab6dcbfd24a" }
 
 # COSMIC CE: night light config lives on the fork's night-light branch.
 [patch.'https://github.com/pop-os/cosmic-settings-daemon']
