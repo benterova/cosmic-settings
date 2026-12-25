@@ -329,7 +329,9 @@ impl page::Page<crate::pages::Message> for Page {
                 let emitter = std::pin::pin!(async move {
                     loop {
                         // If any DRM events occur, a message updating the display list will be sent.
-                        if let Ok(mut guard) = async_fd.writable().await {
+                        if let Ok(mut guard) = async_fd.readable().await {
+                            // Wait for the rest of the events, and for the compositor.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                             guard.clear_ready();
 
                             let drm_hotplug_occurred = &mut false;
@@ -340,9 +342,9 @@ impl page::Page<crate::pages::Message> for Page {
                             if *drm_hotplug_occurred {
                                 _ = tx.send(on_enter().await).await;
                             }
+                        } else {
+                            break;
                         }
-
-                        tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 });
 
