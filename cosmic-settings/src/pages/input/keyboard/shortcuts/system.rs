@@ -63,6 +63,12 @@ impl page::Page<crate::pages::Message> for Page {
             .map(|el| el.map(crate::pages::Message::SystemShortcuts))
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.model
+            .back()
+            .map(crate::pages::Message::SystemShortcuts)
+    }
+
     fn on_context_drawer_close(&mut self) -> Task<crate::pages::Message> {
         self.model.on_context_drawer_close();
         Task::none()

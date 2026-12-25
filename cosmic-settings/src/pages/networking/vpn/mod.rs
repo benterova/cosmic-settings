@@ -219,6 +219,17 @@ impl page::Page<crate::pages::Message> for Page {
         Some(vec![sections.insert(devices_view())])
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        let message = if self.dialog.is_some() {
+            Message::CancelDialog
+        } else if self.view_more_popup.is_some() {
+            Message::ViewMore(None)
+        } else {
+            return None;
+        };
+        Some(crate::pages::Message::Vpn(message))
+    }
+
     fn dialog(&'_ self) -> Option<Element<'_, crate::pages::Message>> {
         self.dialog.as_ref().map(|dialog| match dialog {
             VpnDialog::Error(error_kind, message) => {

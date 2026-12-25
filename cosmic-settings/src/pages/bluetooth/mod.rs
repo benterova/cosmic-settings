@@ -316,6 +316,18 @@ impl page::Page<crate::pages::Message> for Page {
         task
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        let message = match self.dialog {
+            Some(Dialog::RenameDevice { .. }) => Message::RenameDeviceCancel,
+            Some(_) => Message::PinCancel,
+            None if self.model.popup_device.is_some() => Message::PopupDevice(None),
+            // The header leads back to the list of adapters
+            None if self.header().is_some() => Message::SelectAdapter(None),
+            None => return None,
+        };
+        Some(message.into())
+    }
+
     fn dialog(&self) -> Option<Element<'_, crate::pages::Message>> {
         match self.dialog.as_ref()? {
             Dialog::RequestConfirmation {

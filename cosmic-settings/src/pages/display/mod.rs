@@ -449,6 +449,11 @@ impl page::Page<crate::pages::Message> for Page {
     //     })
     // }
 
+    fn back(&self) -> Option<pages::Message> {
+        self.dialog
+            .map(|_| pages::Message::Displays(Message::DialogCancel))
+    }
+
     /// Opens a dialog to confirm the display settings.
     ///
     /// This dialog has a 10 (arbitrary) second counter which will

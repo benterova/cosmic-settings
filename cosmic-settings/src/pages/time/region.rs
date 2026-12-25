@@ -159,6 +159,11 @@ impl page::Page<crate::pages::Message> for Page {
         cosmic::Task::none()
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.expanded_source_popover
+            .map(|_| crate::pages::Message::Region(Message::ExpandLanguagePopover(None)))
+    }
+
     fn context_drawer(&self) -> Option<ContextDrawer<'_, crate::pages::Message>> {
         Some(match self.context.as_ref()? {
             ContextView::AddLanguage => {

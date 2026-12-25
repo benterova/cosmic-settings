@@ -89,6 +89,13 @@ impl page::Page<crate::pages::Message> for Page {
         Some(content)
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.inner
+            .menu
+            .as_ref()
+            .map(|_| pages::Message::DockApplet(Message(applets_inner::Message::Menu(None))))
+    }
+
     fn context_drawer(&self) -> Option<ContextDrawer<'_, crate::pages::Message>> {
         Some(cosmic::app::context_drawer(
             match self.inner.context {

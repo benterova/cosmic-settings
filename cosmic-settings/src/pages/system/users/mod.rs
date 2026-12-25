@@ -281,6 +281,14 @@ impl page::Page<crate::pages::Message> for Page {
             .description(fl!("xdg-entry-users-comment"))
     }
 
+    fn back(&self) -> Option<pages::Message> {
+        let message = match self.dialog.as_ref()? {
+            Dialog::Fingerprint => Message::FingerprintDialogClose,
+            _ => Message::Dialog(None),
+        };
+        Some(message.into())
+    }
+
     fn dialog(&self) -> Option<Element<'_, pages::Message>> {
         let dialog = self.dialog.as_ref()?;
 

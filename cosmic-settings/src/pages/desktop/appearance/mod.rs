@@ -826,6 +826,15 @@ impl page::Page<crate::pages::Message> for Page {
         })
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        if self.rename.is_some() {
+            return Some(crate::pages::Message::Appearance(Message::RenameCancel));
+        }
+        self.import
+            .as_ref()
+            .map(|_| crate::pages::Message::Appearance(Message::ImportCancel))
+    }
+
     fn content(
         &self,
         sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,

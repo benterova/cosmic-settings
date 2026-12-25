@@ -403,6 +403,12 @@ impl page::Page<crate::pages::Message> for Page {
         })
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.save_as
+            .as_ref()
+            .map(|_| crate::pages::Message::AppearanceTheme(Message::SaveAsCancel))
+    }
+
     fn context_drawer(&self) -> Option<ContextDrawer<'_, crate::pages::Message>> {
         self.drawer
             .context_drawer(self.context_view, crate::pages::Message::AppearanceTheme)

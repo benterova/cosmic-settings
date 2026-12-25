@@ -139,6 +139,13 @@ impl page::Page<crate::pages::Message> for Page {
         }
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.dialog()?;
+        self.search_model
+            .back()
+            .map(|msg| crate::pages::Message::KeyboardShortcuts(Message::SearchShortcut(msg)))
+    }
+
     fn dialog(&self) -> Option<Element<'_, crate::pages::Message>> {
         if self.search_model.shortcut_models.is_empty() {
             None

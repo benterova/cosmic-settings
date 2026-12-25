@@ -59,6 +59,13 @@ pub trait Page<Message: Clone + 'static>: Downcast {
         None
     }
 
+    /// What going back closes on this page before the page itself is left, such as a dialog or a
+    /// menu. A dialog must give the message of its cancel button.
+    #[inline]
+    fn back(&self) -> Option<Message> {
+        None
+    }
+
     /// Response from a file chooser dialog request.
     #[inline]
     fn file_chooser(&mut self, _selected: Vec<url::Url>) -> Task<Message> {

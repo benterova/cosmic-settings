@@ -160,6 +160,13 @@ impl<Message: Clone + 'static> Binder<Message> {
         page.dialog()
     }
 
+    /// What going back closes on a page before the page is left.
+    #[must_use]
+    #[inline]
+    pub fn back(&self, id: crate::Entity) -> Option<Message> {
+        self.page.get(id)?.back()
+    }
+
     /// Obtain a reference to a page by its type ID.
     #[must_use]
     #[inline]

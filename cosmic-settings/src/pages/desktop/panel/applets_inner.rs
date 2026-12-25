@@ -150,6 +150,12 @@ impl page::Page<crate::pages::Message> for Page {
         Some(content)
     }
 
+    fn back(&self) -> Option<pages::Message> {
+        self.menu
+            .as_ref()
+            .map(|_| pages::Message::PanelApplet(Message::Menu(None)))
+    }
+
     fn context_drawer(&self) -> Option<ContextDrawer<'_, pages::Message>> {
         Some(match self.context {
             Some(ContextDrawerVariant::AddApplet) => {

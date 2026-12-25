@@ -28,6 +28,7 @@ use cosmic::app::context_drawer::ContextDrawer;
 use cosmic::app::{Core, Task};
 #[cfg(feature = "wayland")]
 use cosmic::cctk::{sctk::output::OutputInfo, wayland_client::protocol::wl_output::WlOutput};
+use cosmic::iced::core::widget::operation::focusable::find_focused;
 use cosmic::iced::event::{self, PlatformSpecific};
 use cosmic::iced::{self, Length, Subscription, keyboard, window};
 use cosmic::prelude::*;
@@ -35,7 +36,7 @@ use cosmic::widget::{
     button, column, container, flex_row, icon, id_container, nav_bar, scrollable, segmented_button,
     settings, text, text_input,
 };
-use cosmic::{Element, surface};
+use cosmic::{Application as _, Element, surface};
 #[cfg(feature = "cosmic-comp-config")]
 use cosmic_comp_config::CosmicCompConfig;
 #[cfg(feature = "wayland")]
@@ -167,6 +168,10 @@ impl SettingsApp {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    /// The back gesture, with the window that got it and whether a widget took the key.
+    Back(window::Id, event::Status),
+    /// The back gesture, after open menus have closed themselves.
+    GoBack,
     #[cfg(feature = "wayland")]
     DesktopInfo,
     Error(String),
@@ -325,7 +330,8 @@ impl cosmic::Application for SettingsApp {
                     daytime,
                 )))
             }),
-            event::listen_with(|event, status, _id| match event {
+            event::listen_with(|event, status, id| match event {
+                event if cosmic::keyboard_nav::is_back(&event) => Some(Message::Back(id, status)),
                 #[cfg(feature = "wayland")]
                 iced::Event::PlatformSpecific(PlatformSpecific::Wayland(
                     wayland::Event::Output(wayland::OutputEvent::Created(Some(info)), o),
@@ -388,6 +394,21 @@ impl cosmic::Application for SettingsApp {
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, message: Message) -> Task<Self::Message> {
         match message {
+            Message::Back(window, status) => {
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                return match status {
+                    event::Status::Ignored => self.go_back(),
+                    // An open menu took it to close itself, which is enough. A text field takes it
+                    // too, but has nothing to close.
+                    event::Status::Captured => iced::runtime::task::widget(find_focused())
+                        .map(|_| cosmic::Action::App(Message::GoBack)),
+                };
+            }
+
+            Message::GoBack => return self.go_back(),
+
             Message::Page(page) => return self.activate_page(page),
 
             Message::None => (),
@@ -1048,6 +1069,35 @@ impl SettingsApp {
             close_context_drawer_task,
             cosmic::task::future(async { Message::SetWindowTitle }),
         ])
+    }
+
+    /// Closes what is on top, or opens the parent page. Does nothing on a page of the sidebar.
+    fn go_back(&mut self) -> Task<crate::Message> {
+        let close = self
+            .pages
+            .back(self.active_page)
+            .map(Message::PageMessage)
+            .unwrap_or(Message::None);
+        if self.pages.dialog(self.active_page).is_some() {
+            return self.update(close);
+        }
+        if self.context_drawer().is_some() {
+            return self.close_context_drawer();
+        }
+        if self.search_active {
+            return self.on_escape();
+        }
+        if self.core.is_condensed() && self.core.nav_bar_active() {
+            self.core.nav_bar_toggle_condensed();
+            return Task::none();
+        }
+        if !matches!(close, Message::None) {
+            return self.update(close);
+        }
+        match self.pages.info[self.active_page].parent {
+            Some(parent) => self.activate_page(parent),
+            None => Task::none(),
+        }
     }
 
     fn set_title(&mut self) -> Task<crate::Message> {

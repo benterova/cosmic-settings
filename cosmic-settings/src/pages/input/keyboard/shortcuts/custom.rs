@@ -552,6 +552,15 @@ impl page::Page<crate::pages::Message> for Page {
             .map(|el| el.map(|m| crate::pages::Message::CustomShortcuts(Message::Shortcut(m))))
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        let message = if self.replace_dialog.is_empty() {
+            Message::Shortcut(self.model.back()?)
+        } else {
+            Message::ReplaceCancel
+        };
+        Some(crate::pages::Message::CustomShortcuts(message))
+    }
+
     fn context_drawer(&self) -> Option<ContextDrawer<'_, crate::pages::Message>> {
         if self.add_shortcut.active {
             Some(
@@ -599,6 +608,8 @@ impl page::Page<crate::pages::Message> for Page {
                 && self.replace_dialog.is_empty()
             {
                 listen_with(|event, _, _| match event {
+                    // The back gesture is no shortcut to record
+                    event if cosmic::keyboard_nav::is_back(&event) => None,
                     iced::event::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                         key,
                         physical_key,

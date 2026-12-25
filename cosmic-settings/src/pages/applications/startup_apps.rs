@@ -203,6 +203,11 @@ impl page::Page<crate::pages::Message> for Page {
         None
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.dialog()
+            .map(|_| Message::CancelRemoveStartupApplication.into())
+    }
+
     fn on_leave(&mut self) -> Task<crate::pages::Message> {
         if let Some(handle) = self.on_enter_handle.take() {
             handle.abort();

@@ -236,6 +236,11 @@ impl Model {
         None
     }
 
+    /// What going back closes before the page or its context drawer.
+    pub(super) fn back(&self) -> Option<ShortcutMessage> {
+        self.dialog().map(|_| ShortcutMessage::CancelReplace)
+    }
+
     pub(super) fn on_enter(&mut self) -> cosmic::Task<ShortcutMessage> {
         let mut shortcuts = self.config.get::<Shortcuts>("defaults").unwrap_or_default();
         self.defaults = shortcuts.clone();
@@ -645,6 +650,8 @@ impl Model {
     ) -> cosmic::iced::Subscription<ShortcutMessage> {
         if self.editing.is_some() && self.replace_dialog.is_none() {
             listen_with(|event, _, _| match event {
+                // The back gesture is no shortcut to record
+                event if cosmic::keyboard_nav::is_back(&event) => None,
                 iced::event::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key,
                     physical_key,

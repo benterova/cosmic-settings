@@ -345,6 +345,11 @@ impl page::Page<crate::pages::Message> for Page {
             .description(fl!("xdg-entry-keyboard-comment"))
     }
 
+    fn back(&self) -> Option<crate::pages::Message> {
+        self.expanded_source_popover
+            .map(|_| crate::pages::Message::Keyboard(Message::ExpandInputSourcePopover(None)))
+    }
+
     fn context_drawer(&self) -> Option<ContextDrawer<'_, crate::pages::Message>> {
         self.context.as_ref().map(|context| match context {
             Context::ShowInputSourcesContext => {
