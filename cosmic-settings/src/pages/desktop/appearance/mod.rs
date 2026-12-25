@@ -879,6 +879,8 @@ impl page::Page<crate::pages::Message> for Page {
         if let Some(handle) = self.on_enter_handle.take() {
             handle.abort();
         }
+        // Frees the pictures of the cards. They are loaded again on enter.
+        self.decks = Vec::new();
         tasks.push(self.drawer.on_leave());
         tasks.push(cosmic::task::message(crate::pages::Message::Appearance(
             Message::Left,
