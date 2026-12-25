@@ -177,7 +177,8 @@ pub async fn load_each_from_path(
                 }
             })
         })
-        .buffered(4)
+        // Each one holds a full-size picture while it is decoded.
+        .buffered(2)
         .filter_map(|value| async { value.ok().flatten() })
         .take(500);
 
