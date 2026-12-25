@@ -25,6 +25,7 @@ pub enum Message {
     Surface(cosmic::surface::Action<crate::app::Message>),
     RefreshTablets,
     RefreshDisplays,
+    Displays(Vec<String>),
 }
 
 impl From<Message> for crate::pages::Message {
@@ -107,16 +108,24 @@ pub fn get_pen_interface(devices: &[udev::Device]) -> Option<&udev::Device> {
     })
 }
 
-pub fn get_connected_displays() -> Vec<String> {
-    let mut displays: Vec<String> = futures::executor::block_on(async {
-        cosmic_randr_shell::list()
-            .await
-            .map(|l| l.outputs.values().map(|o| o.name.clone()).collect())
-            .unwrap_or_default()
-    });
+/// Asks `cosmic-randr` for the names of the displays, on a thread that may block.
+fn load_displays() -> Task<Message> {
+    cosmic::task::future(async {
+        let displays = tokio::task::spawn_blocking(|| {
+            futures::executor::block_on(cosmic_randr_shell::list())
+                .map(|l| l.outputs.values().map(|o| o.name.clone()).collect())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
 
+        Message::Displays(displays)
+    })
+}
+
+/// The choices for the display of a tablet. The first one is no display.
+fn display_choices(mut displays: Vec<String>) -> Vec<String> {
     displays.insert(0, fl!("drawing-tablet", "not-set"));
-
     displays
 }
 
@@ -127,13 +136,11 @@ impl Default for Page {
             .get("saved_input_devices")
             .unwrap_or_else(|_| HashMap::new());
 
-        let connected_tablets = get_connected_tablets();
-        let connected_displays = get_connected_displays();
-
+        // The devices and the displays are loaded on enter, to not delay the start.
         Page {
             entity: page::Entity::null(),
-            connected_tablets,
-            connected_displays,
+            connected_tablets: HashMap::new(),
+            connected_displays: display_choices(Vec::new()),
             saved_input_devices,
             tablet_config,
         }
@@ -184,7 +191,8 @@ impl page::Page<crate::pages::Message> for Page {
     }
 
     fn on_enter(&mut self) -> Task<crate::pages::Message> {
-        Task::none()
+        self.connected_tablets = get_connected_tablets();
+        load_displays().map(Into::into)
     }
 
     fn subscription(&self, _core: &cosmic::Core) -> Subscription<crate::pages::Message> {
@@ -336,7 +344,11 @@ impl Page {
             }
 
             Message::RefreshDisplays => {
-                self.connected_displays = get_connected_displays();
+                return load_displays().map(|message| crate::pages::Message::from(message).into());
+            }
+
+            Message::Displays(displays) => {
+                self.connected_displays = display_choices(displays);
             }
 
             Message::Surface(a) => {
