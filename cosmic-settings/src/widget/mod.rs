@@ -8,9 +8,9 @@ use cosmic::cosmic_theme::Spacing;
 use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Alignment, Length};
 use cosmic::widget::color_picker::ColorPickerUpdate;
-use cosmic::widget::space::{horizontal, vertical};
+use cosmic::widget::space::horizontal;
 use cosmic::widget::{
-    self, ColorPickerModel, button, column, container, divider, icon, list, row, settings, text,
+    self, ColorPickerModel, button, column, container, icon, list, row, settings, text,
 };
 use cosmic::{Apply, Element, theme};
 use cosmic_settings_page as page;
@@ -47,42 +47,6 @@ pub fn color_picker_context_view<'a, Message: Clone + 'static>(
         .spacing(spacing.space_m)
         .width(Length::Fill)
         .apply(Element::from)
-}
-
-#[must_use]
-pub fn search_header<Message>(
-    pages: &page::Binder<Message>,
-    page: page::Entity,
-) -> cosmic::Element<'_, crate::Message> {
-    let page_meta = &pages.info[page];
-
-    let mut column_children = Vec::with_capacity(4);
-
-    if let Some(parent) = page_meta.parent {
-        let parent_meta = &pages.info[parent];
-
-        column_children.push(
-            text::body(parent_meta.title.as_str())
-                .apply(container)
-                .padding([0, 0, 0, 6])
-                .into(),
-        );
-    }
-
-    column_children.push(
-        crate::widget::search_page_link(&page_meta.title)
-            .on_press(crate::Message::Page(page))
-            .into(),
-    );
-
-    column_children.push(vertical().height(Length::Fixed(8.)).into());
-    column_children.push(divider::horizontal::heavy().into());
-
-    column::with_children(column_children).into()
-}
-
-pub fn search_page_link<Message: 'static>(title: &str) -> button::TextButton<'_, Message> {
-    button::text(title).class(button::ButtonClass::Link)
 }
 
 #[must_use]

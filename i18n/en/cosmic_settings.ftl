@@ -1,6 +1,7 @@
 dbus-connection-error = Failed to connect to DBus
 ok = OK
 unknown = Unknown
+search-no-results = No settings found
 
 number = { $number }
 

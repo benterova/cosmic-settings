@@ -217,17 +217,34 @@ impl<Message: Clone + 'static> Binder<Message> {
             .or_insert_with(|| Box::<Resource>::default());
     }
 
-    /// Finds content of panels that match the search.
-    pub fn search<'a>(
-        &'a self,
-        rule: &'a Regex,
-    ) -> impl Iterator<Item = (crate::Entity, section::Entity)> + 'a {
-        self.content.iter().flat_map(move |(page, sections)| {
-            sections
-                .iter()
-                .filter(|&id| self.sections[*id].search_matches(rule))
-                .map(move |&id| (page, id))
-        })
+    /// Finds pages that match the search, with the names of their sections that match.
+    ///
+    /// Pages whose title matches come first.
+    #[must_use]
+    pub fn search(&self, rule: &Regex) -> Vec<(crate::Entity, Vec<&str>)> {
+        let mut results: Vec<_> = self
+            .info
+            .iter()
+            .filter_map(|(page, info)| {
+                let mut names = Vec::new();
+                for section in self.content(page).unwrap_or_default() {
+                    if let Some(name) = self.sections[*section].search_match(rule)
+                        && !names.contains(&name)
+                    {
+                        names.push(name);
+                    }
+                }
+
+                let is_title = rule.is_match(&info.title);
+                (is_title || !names.is_empty()).then_some((is_title, page, names))
+            })
+            .collect();
+        results.sort_by_key(|(is_title, ..)| !is_title);
+
+        results
+            .into_iter()
+            .map(|(_, page, names)| (page, names))
+            .collect()
     }
 
     /// Returns the sub-pages of a page, if it has any.
@@ -243,5 +260,101 @@ pub trait AutoBind<Message: Clone + 'static>: Page<Message> + Default + 'static 
     #[inline]
     fn sub_pages(page: crate::Insert<Message>) -> crate::Insert<Message> {
         page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestPage {
+        title: &'static str,
+        sections: Vec<(&'static str, &'static str, bool)>,
+    }
+
+    impl Page<()> for TestPage {
+        fn info(&self) -> Info {
+            Info::new(self.title, "").title(self.title)
+        }
+
+        fn content(&self, sections: &mut SlotMap<section::Entity, Section<()>>) -> Option<Content> {
+            Some(
+                self.sections
+                    .iter()
+                    .map(|(title, description, ignore)| {
+                        let mut section = Section::default().title(*title);
+                        section.descriptions.insert((*description).to_owned());
+                        section.search_ignore = *ignore;
+                        sections.insert(section)
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    fn search(phrase: &str) -> Vec<(String, Vec<String>)> {
+        let mut binder = Binder::default();
+        binder.register_page(TestPage {
+            title: "Appearance",
+            sections: vec![
+                ("Frosted glass", "Display effects", true),
+                ("Night colors", "Dark", false),
+            ],
+        });
+        binder.register_page(TestPage {
+            title: "Displays",
+            sections: vec![("Night light", "Schedule", false), ("", "Scale", false)],
+        });
+        binder.register_page(TestPage {
+            title: "Light",
+            sections: Vec::new(),
+        });
+
+        let rule = Regex::new(&format!("(?i){}", regex::escape(phrase))).unwrap();
+        binder
+            .search(&rule)
+            .into_iter()
+            .map(|(page, names)| {
+                (
+                    binder.info[page].title.clone(),
+                    names.into_iter().map(str::to_owned).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn found(page: &str, names: &[&str]) -> (String, Vec<String>) {
+        (
+            page.to_owned(),
+            names.iter().map(|name| (*name).to_owned()).collect(),
+        )
+    }
+
+    #[test]
+    fn search_lists_each_page_once() {
+        assert_eq!(
+            search("night"),
+            [
+                found("Appearance", &["Night colors"]),
+                found("Displays", &["Night light"])
+            ]
+        );
+        assert_eq!(search("night light"), [found("Displays", &["Night light"])]);
+    }
+
+    #[test]
+    fn search_names_the_section_of_a_description() {
+        assert_eq!(search("schedule"), [found("Displays", &["Night light"])]);
+        assert_eq!(search("scale"), [found("Displays", &["Scale"])]);
+    }
+
+    #[test]
+    fn search_puts_page_titles_first_and_skips_ignored_sections() {
+        assert_eq!(
+            search("light"),
+            [found("Light", &[]), found("Displays", &["Night light"])]
+        );
+        assert_eq!(search("display"), [found("Displays", &[])]);
+        assert!(search("frosted").is_empty());
     }
 }

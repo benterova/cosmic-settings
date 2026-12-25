@@ -53,24 +53,24 @@ impl<Message: Clone + 'static> Default for Section<Message> {
 }
 
 impl<Message: Clone + 'static> Section<Message> {
+    /// Returns the text of the section that matches a search. The title comes first.
     #[must_use]
     #[inline]
-    pub fn search_matches(&self, rule: &Regex) -> bool {
+    pub fn search_match(&self, rule: &Regex) -> Option<&str> {
         if self.search_ignore {
-            return false;
+            return None;
         }
 
-        if rule.is_match(self.title.as_str()) {
-            return true;
-        }
-
-        for (_, description) in &self.descriptions {
-            if rule.is_match(description) {
-                return true;
-            }
-        }
-
-        false
+        std::iter::once(&self.title)
+            .chain(self.descriptions.iter().map(|(_, description)| description))
+            .find(|text| rule.is_match(text))
+            .map(|text| {
+                if self.title.is_empty() {
+                    text.as_str()
+                } else {
+                    self.title.as_str()
+                }
+            })
     }
 
     #[inline]
