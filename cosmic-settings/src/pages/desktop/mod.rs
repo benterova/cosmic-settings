@@ -41,11 +41,14 @@ impl page::AutoBind<crate::pages::Message> for Page {
         #[cfg(feature = "wayland")]
         {
             page = page.sub_page::<panel::Page>();
-            page = page.sub_page::<dock::Page>();
+            // Only desktop mode has a dock, and windows that do not fill the screen.
+            if !cosmic::config::tablet_mode() {
+                page = page.sub_page::<dock::Page>();
+            }
         }
 
         #[cfg(feature = "page-window-management")]
-        {
+        if !cosmic::config::tablet_mode() {
             page = page.sub_page::<window_management::Page>();
         }
 

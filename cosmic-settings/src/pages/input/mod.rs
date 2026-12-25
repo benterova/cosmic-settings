@@ -221,21 +221,27 @@ impl page::Page<crate::pages::Message> for Page {
 
 impl page::AutoBind<crate::pages::Message> for Page {
     fn sub_pages(page: page::Insert<crate::pages::Message>) -> page::Insert<crate::pages::Message> {
-        let insert = page
-            .sub_page::<keyboard::Page>()
-            .sub_page::<mouse::Page>()
-            .sub_page::<drawing_tablet::Page>();
+        let is_desktop = !cosmic::config::tablet_mode();
+        let mut insert = page.sub_page::<keyboard::Page>();
 
-        if system_has_touchpad() {
-            insert.sub_page::<touchpad::Page>()
-        } else {
-            insert
+        if is_desktop || system_has_device("ID_INPUT_MOUSE") {
+            insert = insert.sub_page::<mouse::Page>();
         }
+
+        if is_desktop {
+            insert = insert.sub_page::<drawing_tablet::Page>();
+        }
+
+        if system_has_device("ID_INPUT_TOUCHPAD") {
+            insert = insert.sub_page::<touchpad::Page>();
+        }
+
+        insert
     }
 }
 
-/// Uses `udev` to check if a touchpad device exists on the system.
-fn system_has_touchpad() -> bool {
+/// Uses `udev` to check if an input device with this property exists on the system.
+fn system_has_device(property: &str) -> bool {
     let Ok(mut enumerator) = udev::Enumerator::new() else {
         return false;
     };
@@ -248,7 +254,7 @@ fn system_has_touchpad() -> bool {
 
     devices.any(|device| {
         device
-            .property_value("ID_INPUT_TOUCHPAD")
+            .property_value(property)
             .is_some_and(|value| value == "1")
     })
 }

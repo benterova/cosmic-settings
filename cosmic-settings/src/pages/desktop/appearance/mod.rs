@@ -830,9 +830,11 @@ impl page::Page<crate::pages::Message> for Page {
         &self,
         sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
     ) -> Option<page::Content> {
-        // Tablet mode hides it, so a search must not lead to it.
+        // Tablet mode hides these two, so a search must not lead to them.
         let mut frosted = frosted::section();
         frosted.search_ignore = cosmic::config::tablet_mode();
+        let mut window_management = window_management();
+        window_management.search_ignore = cosmic::config::tablet_mode();
 
         Some(vec![
             sections.insert(mode_and_auto::section()),
@@ -844,7 +846,7 @@ impl page::Page<crate::pages::Message> for Page {
             )),
             sections.insert(interface_density()),
             sections.insert(frosted),
-            sections.insert(window_management()),
+            sections.insert(window_management),
             sections.insert(toolkit_theming()),
         ])
     }
@@ -948,6 +950,7 @@ pub fn window_management() -> Section<crate::pages::Message> {
     Section::default()
         .title(fl!("window-management-appearance"))
         .descriptions(descriptions)
+        .show_while::<Page>(|_| !cosmic::config::tablet_mode())
         .view::<Page>(move |_binder, page, section| {
             let descriptions = &section.descriptions;
 
