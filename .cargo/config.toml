@@ -5,7 +5,7 @@ replace-with = "eyahos-libcosmic"
 
 [source.eyahos-libcosmic]
 git = "https://github.com/benterova/libcosmic"
-branch = "eyahos-settings"
+branch = "eyahos"
 
 [source.smithay-clipboard]
 git = "https://github.com/pop-os/smithay-clipboard"
