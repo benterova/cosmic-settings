@@ -14,12 +14,14 @@ use cosmic_settings_page::{self as page, Section, section};
 use futures::executor::block_on;
 use intmap::IntMap;
 use slotmap::SlotMap;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 const AUDIO_CONFIG: &str = "com.system76.CosmicAudio";
 const AMPLIFICATION_SINK: &str = "amplification_sink";
+/// The time between two writes while a slider is dragged.
+const WRITE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -48,11 +50,83 @@ impl From<Message> for crate::Message {
 pub struct Page {
     entity: page::Entity,
     model: model::Model,
-    client: Option<Rc<RefCell<audio_client::Client>>>,
+    client: Option<Arc<tokio::sync::Mutex<audio_client::Client>>>,
+    writes: Arc<Mutex<Writes>>,
     desktop_entries: DesktopEntryCache,
     playback_icons: IntMap<u32, String>,
     amplification_sink: bool,
     expanded: Option<u32>,
+}
+
+/// The latest values of the sliders, which are not sent yet.
+#[derive(Default)]
+struct Writes {
+    pending: BTreeMap<u32, Write>,
+    is_writing: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Write {
+    volume: Option<u32>,
+    balance: Option<f32>,
+}
+
+impl Writes {
+    /// Returns whether a writer has to be started.
+    fn add(&mut self, node_id: u32, set: impl FnOnce(&mut Write)) -> bool {
+        set(self.pending.entry(node_id).or_default());
+        !std::mem::replace(&mut self.is_writing, true)
+    }
+
+    /// Returns what the writer has to send next. It has to stop if there is nothing.
+    fn next(&mut self) -> Option<BTreeMap<u32, Write>> {
+        if self.pending.is_empty() {
+            self.is_writing = false;
+            return None;
+        }
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+/// Sends the values of the sliders until none is left.
+async fn write_all(
+    client: Arc<tokio::sync::Mutex<audio_client::Client>>,
+    writes: Arc<Mutex<Writes>>,
+) {
+    loop {
+        let next = writes.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some(next) = next else {
+            return;
+        };
+
+        for (node_id, Write { volume, balance }) in next {
+            let mut client = client.lock().await;
+            if let Some(volume) = volume {
+                match client.conn.set_node_volume(node_id, volume).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(why)) => {
+                        tracing::error!(?why, node_id, volume, "daemon rejected playback volume");
+                    }
+                    Err(why) => {
+                        tracing::error!(?why, node_id, volume, "failed to set playback volume");
+                    }
+                }
+            }
+            if balance.is_some() {
+                match client.conn.set_node_volume_balance(node_id, balance).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(why)) => {
+                        tracing::error!(?why, node_id, balance, "daemon rejected playback balance");
+                    }
+                    Err(why) => {
+                        tracing::error!(?why, node_id, balance, "failed to set playback balance");
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(WRITE_INTERVAL).await;
+    }
 }
 
 impl page::AutoBind<crate::pages::Message> for Page {}
@@ -103,6 +177,28 @@ impl page::Page<crate::pages::Message> for Page {
 }
 
 impl Page {
+    /// Sends a value of a slider without blocking. Only the latest value is kept.
+    fn write(
+        &self,
+        node_id: u32,
+        set: impl FnOnce(&mut Write),
+    ) -> cosmic::Task<crate::app::Message> {
+        let Some(client) = self.client.clone() else {
+            tracing::warn!(node_id, "audio client is not connected");
+            return cosmic::Task::none();
+        };
+        let must_start = self
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(node_id, set);
+        if must_start {
+            cosmic::Task::future(write_all(client, Arc::clone(&self.writes))).discard()
+        } else {
+            cosmic::Task::none()
+        }
+    }
+
     fn resolve_playback_icon(&mut self, node_id: u32, info: &audio_client::PlaybackInfo) {
         let Some(candidate) = [
             info.application_id.as_deref(),
@@ -159,7 +255,8 @@ impl Page {
 
             Message::Model(cosmic_settings_sound::Message::Client(client)) => {
                 if let Some(client) = Arc::into_inner(client) {
-                    self.client = Some(Rc::new(RefCell::new(client)));
+                    self.client = Some(Arc::new(tokio::sync::Mutex::new(client)));
+                    self.writes = Arc::default();
                     self.model = model::Model::default();
                     self.playback_icons = IntMap::new();
                 }
@@ -169,7 +266,9 @@ impl Page {
                 self.model
                     .update(audio_client::Event::NodeMute(node_id, mute));
                 if let Some(client) = &self.client {
-                    match block_on(client.borrow_mut().conn.set_node_mute(node_id, mute)) {
+                    match block_on(async {
+                        client.lock().await.conn.set_node_mute(node_id, mute).await
+                    }) {
                         Ok(Ok(_)) => {}
                         Ok(Err(why)) => {
                             tracing::error!(?why, node_id, mute, "daemon rejected playback mute");
@@ -193,40 +292,7 @@ impl Page {
                     playback.balance = Some(balance);
                 }
 
-                if let Some(client) = &self.client {
-                    match block_on(
-                        client
-                            .borrow_mut()
-                            .conn
-                            .set_node_volume_balance(playback_id, Some(balance)),
-                    ) {
-                        Ok(Ok(volume)) => {
-                            self.model.update(audio_client::Event::NodeVolume(
-                                playback_id,
-                                volume.volume,
-                                volume.balance,
-                            ));
-                        }
-                        Ok(Err(why)) => {
-                            tracing::error!(
-                                ?why,
-                                playback_id,
-                                balance,
-                                "daemon rejected playback balance"
-                            );
-                        }
-                        Err(why) => {
-                            tracing::error!(
-                                ?why,
-                                playback_id,
-                                balance,
-                                "failed to set playback balance"
-                            );
-                        }
-                    }
-                } else {
-                    tracing::warn!(playback_id, balance, "audio client is not connected");
-                }
+                return self.write(playback_id, |write| write.balance = Some(balance));
             }
 
             Message::SetSink(playback_id, sorted_pos) => {
@@ -238,12 +304,14 @@ impl Page {
                 };
 
                 if let Some(client) = &self.client {
-                    match block_on(
+                    match block_on(async {
                         client
-                            .borrow_mut()
+                            .lock()
+                            .await
                             .conn
-                            .set_playback_sink(playback_id, sink_id),
-                    ) {
+                            .set_playback_sink(playback_id, sink_id)
+                            .await
+                    }) {
                         Ok(Ok(())) => {
                             if let Some(playback) = self
                                 .model
@@ -285,24 +353,7 @@ impl Page {
                 {
                     playback.volume = volume;
                 }
-                if let Some(client) = &self.client {
-                    match block_on(client.borrow_mut().conn.set_node_volume(node_id, volume)) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(why)) => {
-                            tracing::error!(
-                                ?why,
-                                node_id,
-                                volume,
-                                "daemon rejected playback volume"
-                            );
-                        }
-                        Err(why) => {
-                            tracing::error!(?why, node_id, volume, "failed to set playback volume");
-                        }
-                    }
-                } else {
-                    tracing::warn!(node_id, volume, "audio client is not connected");
-                }
+                return self.write(node_id, |write| write.volume = Some(volume));
             }
 
             Message::Surface(action) => {
@@ -461,4 +512,41 @@ pub fn view() -> Section<crate::pages::Message> {
 
         applications.into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_latest_value_of_a_slider_is_sent() {
+        let mut writes = Writes::default();
+        assert!(writes.add(1, |write| write.volume = Some(10)));
+        // The writer is running, so no other one is started.
+        assert!(!writes.add(1, |write| write.volume = Some(20)));
+        assert!(!writes.add(1, |write| write.balance = Some(0.5)));
+        assert!(!writes.add(2, |write| write.volume = Some(30)));
+
+        let next = writes.next().unwrap();
+        assert_eq!(
+            next[&1],
+            Write {
+                volume: Some(20),
+                balance: Some(0.5)
+            }
+        );
+        assert_eq!(next[&2].volume, Some(30));
+    }
+
+    #[test]
+    fn a_value_during_a_write_is_not_lost() {
+        let mut writes = Writes::default();
+        assert!(writes.add(1, |write| write.volume = Some(10)));
+        assert!(writes.next().is_some());
+        assert!(!writes.add(1, |write| write.volume = Some(11)));
+        assert_eq!(writes.next().unwrap()[&1].volume, Some(11));
+        assert!(writes.next().is_none());
+        // The writer has stopped, so the next value starts one.
+        assert!(writes.add(1, |write| write.volume = Some(12)));
+    }
 }
