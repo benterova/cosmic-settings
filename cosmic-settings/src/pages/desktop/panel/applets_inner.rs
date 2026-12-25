@@ -56,7 +56,8 @@ static REORDER_ID: LazyLock<Id> = LazyLock::new(Id::unique);
 
 pub struct Page {
     pub(crate) entity: page::Entity,
-    pub(crate) available_entries: Vec<Applet<'static>>,
+    /// `None` until the desktop entries were read.
+    pub(crate) available_entries: Option<Vec<Applet<'static>>>,
     pub(crate) config_helper: Option<Config>,
     pub(crate) current_config: Option<CosmicPanelConfig>,
     pub(crate) drag: Option<Drag>,
@@ -76,11 +77,7 @@ impl Default for Page {
         });
         Self {
             entity: page::Entity::null(),
-            available_entries: freedesktop_desktop_entry::Iter::new(
-                freedesktop_desktop_entry::default_paths(),
-            )
-            .filter_map(|p| Applet::try_from(Cow::from(p)).ok())
-            .collect(),
+            available_entries: None,
             config_helper,
             current_config,
             drag: None,
@@ -89,6 +86,21 @@ impl Default for Page {
             context: None,
         }
     }
+}
+
+/// Reads all desktop entries to find the installed applets, on a thread that may block.
+pub fn load_applets() -> Task<Message> {
+    cosmic::task::future(async {
+        let applets = tokio::task::spawn_blocking(|| {
+            freedesktop_desktop_entry::Iter::new(freedesktop_desktop_entry::default_paths())
+                .filter_map(|p| Applet::try_from(Cow::from(p)).ok())
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        Message::Applets(applets)
+    })
 }
 
 pub trait AppletsPage {
@@ -157,6 +169,10 @@ impl page::Page<crate::pages::Message> for Page {
             }
             None => return None,
         })
+    }
+
+    fn on_enter(&mut self) -> Task<crate::pages::Message> {
+        load_applets().map(crate::pages::Message::PanelApplet)
     }
 
     fn on_leave(&mut self) -> Task<crate::pages::Message> {
@@ -306,12 +322,11 @@ impl Page {
             ..
         } = theme::spacing();
         let mut list_column = list_column();
+        let Some(available_entries) = self.available_entries.as_ref() else {
+            return list_column.add(text::body(fl!("applets-loading"))).into();
+        };
         let mut has_some = false;
-        for info in self
-            .available_entries
-            .iter()
-            .filter(|a| a.matches(&self.search))
-        {
+        for info in available_entries.iter().filter(|a| a.matches(&self.search)) {
             if let Some(config) = self.current_config.as_ref() {
                 if let Some(center) = config.plugins_center.as_ref()
                     && center.iter().any(|a| a.as_str() == info.id.as_ref())
@@ -377,7 +392,7 @@ impl Page {
                 });
             }
             Message::Applets(applets) => {
-                self.available_entries = applets;
+                self.available_entries = Some(applets);
             }
             Message::Lift(id) => {
                 self.menu = None;
@@ -473,11 +488,15 @@ pub fn lists<
         let Some(config) = page.current_config.as_ref() else {
             return Element::from(text::body(fl!("unknown")));
         };
+        // Without the entries, no applet has a name, and all would seem to be gone.
+        let Some(available_entries) = page.available_entries.as_ref() else {
+            return Element::from(text::body(fl!("applets-loading")));
+        };
         let segments = Segments::of(config);
         let is_home = page.drag.as_ref().is_none_or(|drag| drag.home == segments);
         let shown = segments.0.map(|list| {
             list.iter()
-                .filter_map(|id| page.available_entries.iter().find(|e| e.id == id.as_str()))
+                .filter_map(|id| available_entries.iter().find(|e| e.id == id.as_str()))
                 .map(Applet::borrowed)
                 .collect()
         });
@@ -1376,13 +1395,15 @@ mod tests {
         };
         Page {
             entity: page::Entity::null(),
-            available_entries: ["Time", "Call", "Shade", "Tray", "Network", "Battery"]
-                .into_iter()
-                .map(|id| Applet {
-                    id: Cow::from(id),
-                    ..Applet::default()
-                })
-                .collect(),
+            available_entries: Some(
+                ["Time", "Call", "Shade", "Tray", "Network", "Battery"]
+                    .into_iter()
+                    .map(|id| Applet {
+                        id: Cow::from(id),
+                        ..Applet::default()
+                    })
+                    .collect(),
+            ),
             config_helper: None,
             current_config: Some(config),
             drag: None,

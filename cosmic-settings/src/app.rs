@@ -49,7 +49,6 @@ use desktop::{
 #[cfg(feature = "wayland")]
 use event::wayland;
 use page::Entity;
-use std::borrow::Cow;
 use std::str::FromStr;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -882,20 +881,17 @@ impl cosmic::Application for SettingsApp {
             Message::PanelConfig(_) => {}
             #[cfg(feature = "wayland")]
             Message::DesktopInfo => {
-                let info_list: Vec<_> = freedesktop_desktop_entry::Iter::new(
-                    freedesktop_desktop_entry::default_paths(),
-                )
-                .filter_map(|p| applets_inner::Applet::try_from(Cow::from(p)).ok())
-                .collect();
-
-                page::update!(
-                    self.pages,
-                    dock::applets::Message(applets_inner::Message::Applets(info_list.clone())),
-                    dock::applets::Page
-                );
-                if let Some(page) = self.pages.page_mut::<applets_inner::Page>() {
-                    return page
-                        .update(applets_inner::Message::Applets(info_list))
+                // The other pages read the entries when they are opened.
+                let active_page = Some(self.active_page);
+                if active_page == self.pages.page_id::<applets_inner::Page>() {
+                    return applets_inner::load_applets()
+                        .map(crate::pages::Message::PanelApplet)
+                        .map(Message::PageMessage)
+                        .map(Into::into);
+                } else if active_page == self.pages.page_id::<dock::applets::Page>() {
+                    return applets_inner::load_applets()
+                        .map(|msg| crate::pages::Message::DockApplet(dock::applets::Message(msg)))
+                        .map(Message::PageMessage)
                         .map(Into::into);
                 }
             }

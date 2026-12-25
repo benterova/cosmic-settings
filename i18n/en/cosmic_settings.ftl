@@ -490,6 +490,7 @@ place-here = Place applets here
 end-segment = End segment
 large = Large
 no-applets-found = No applets found...
+applets-loading = Loading applets...
 panel-bottom = Bottom
 panel-left = Left
 panel-right = Right

@@ -6,7 +6,6 @@ use cosmic::{Apply, Element, Task};
 use cosmic_panel_config::CosmicPanelConfig;
 use cosmic_settings_page::{self as page, Section, section};
 use slotmap::{Key, SlotMap};
-use std::borrow::Cow;
 
 use crate::app;
 use crate::pages::desktop::panel::applets_inner::{self, AppletsPage, ContextDrawerVariant, lists};
@@ -27,11 +26,7 @@ impl Default for Page {
         Self {
             inner: applets_inner::Page {
                 entity: page::Entity::null(),
-                available_entries: freedesktop_desktop_entry::Iter::new(
-                    freedesktop_desktop_entry::default_paths(),
-                )
-                .filter_map(|p| applets_inner::Applet::try_from(Cow::from(p)).ok())
-                .collect(),
+                available_entries: None,
                 config_helper,
                 current_config,
                 drag: None,
@@ -105,6 +100,10 @@ impl page::Page<crate::pages::Message> for Page {
             },
             crate::pages::Message::CloseContextDrawer,
         ))
+    }
+
+    fn on_enter(&mut self) -> Task<crate::pages::Message> {
+        applets_inner::load_applets().map(|msg| pages::Message::DockApplet(Message(msg)))
     }
 
     fn on_leave(&mut self) -> Task<crate::pages::Message> {
