@@ -207,6 +207,8 @@ pub struct Page {
     dialog: Option<Dialog>,
     heading: String,
     scan_timer: ScanTimer,
+    /// Lets a start of the search wait for a stop that is still running.
+    scan_lock: Arc<tokio::sync::Mutex<()>>,
 
     // Set to true when the org.bluez dbus service is unknown.
     bluez_service_unknown: bool,
@@ -559,11 +561,17 @@ impl Page {
 
     fn pause_scan(&mut self) -> Task<crate::Message> {
         self.model.scan_paused = true;
+        for adapter in self.model.adapters.values_mut() {
+            // A start without an answer would keep the search from starting again.
+            adapter.scanning = Active::Disabled;
+        }
         let Some(connection) = self.connection.clone() else {
             return Task::none();
         };
         let adapters: Vec<_> = self.model.adapters.keys().cloned().collect();
+        let lock = Arc::clone(&self.scan_lock);
         Task::future(async move {
+            let _guard = lock.lock().await;
             for path in adapters {
                 stop_discovery(connection.clone(), path).await;
             }
@@ -571,21 +579,36 @@ impl Page {
         .discard()
     }
 
-    fn resume_scan(&mut self) -> Task<crate::Message> {
+    /// Ends the pause, and starts the time without input again.
+    fn resume_timer(&mut self) -> Task<crate::Message> {
         self.model.scan_paused = false;
         self.scan_timer.last_input = Instant::now();
+        self.scan_timer.unfocused = None;
         let deadline = self.scan_timer.deadline();
-        let mut tasks = vec![self.scan_timer.start(deadline).map(Into::into)];
+        self.scan_timer.start(deadline).map(Into::into)
+    }
 
-        if let Some(connection) = self.connection.clone()
-            && let Some((path, adapter)) = self.model.get_selected_adapter_mut()
-            && adapter.enabled == Active::Enabled
-        {
-            adapter.scanning = Active::Enabling;
-            tasks.push(cosmic::task::future(start_discovery(connection, path)));
+    /// Starts the search on the selected adapter, if that is on.
+    fn start_scan(&mut self) -> Option<impl Future<Output = Event> + Send + 'static> {
+        let connection = self.connection.clone()?;
+        let lock = Arc::clone(&self.scan_lock);
+        let (path, adapter) = self.model.get_selected_adapter_mut()?;
+        if adapter.enabled != Active::Enabled {
+            return None;
         }
+        adapter.scanning = Active::Enabling;
+        Some(async move {
+            let _guard = lock.lock().await;
+            start_discovery(connection, path).await
+        })
+    }
 
-        Task::batch(tasks)
+    fn resume_scan(&mut self) -> Task<crate::Message> {
+        let timer = self.resume_timer();
+        match self.start_scan() {
+            Some(scan) => Task::batch([timer, cosmic::task::future(scan)]),
+            None => timer,
+        }
     }
 
     pub fn update(&mut self, message: Message) -> cosmic::Task<crate::Message> {
@@ -825,6 +848,8 @@ impl Page {
 
             Message::Input => {
                 self.scan_timer.last_input = Instant::now();
+                // Whoever touches the window uses it, also if the focus is elsewhere.
+                self.scan_timer.unfocused = None;
             }
 
             Message::Focused(true) => {
@@ -865,13 +890,8 @@ impl Page {
             Message::SetActive(active) => {
                 if active && self.model.scan_paused {
                     // The search starts when the adapter reports that it is on.
-                    self.model.scan_paused = false;
-                    let deadline = self.scan_timer.deadline();
-                    let timer = self.scan_timer.start(deadline);
-                    return Task::batch([
-                        timer.map(Into::into),
-                        self.update(Message::SetActive(true)),
-                    ]);
+                    let timer = self.resume_timer();
+                    return Task::batch([timer, self.update(Message::SetActive(true))]);
                 }
                 if let Some(connection) = self.connection.clone() {
                     if let Some((path, adapter)) = self.model.get_selected_adapter_mut() {
@@ -1044,6 +1064,19 @@ impl Page {
                             return cosmic::Task::none();
                         }
                         device.enabled = Active::Enabling;
+                        if self.model.scan_paused {
+                            // The pause also made the adapter not pairable, and then the keys of
+                            // some devices are not kept. So the search has to start first.
+                            let timer = self.resume_timer();
+                            let scan = self.start_scan();
+                            let connect = cosmic::task::future(async move {
+                                if let Some(scan) = scan {
+                                    scan.await;
+                                }
+                                connect_device(connection, path).await
+                            });
+                            return Task::batch([timer, connect]);
+                        }
                         return cosmic::task::future(connect_device(connection, path));
                     }
                 } else {
@@ -1596,6 +1629,41 @@ mod tests {
         end_scan_timer(&mut page);
         let _task = page.update(Message::SetActive(true));
         assert!(!page.model.scan_paused);
+    }
+
+    #[tokio::test]
+    async fn scan_resumes_for_long_enough() {
+        let mut page = Page::default();
+        let _task = page.on_enter();
+        let long_ago = Instant::now().checked_sub(IDLE_TIMEOUT).unwrap();
+
+        // The focus is not always reported when it comes back.
+        page.scan_timer.unfocused = Some(long_ago);
+        let generation = page.scan_timer.generation;
+        let _task = page.update(Message::ScanTimer(generation));
+        assert!(page.model.scan_paused);
+        let _task = page.update(Message::Scan);
+        let generation = page.scan_timer.generation;
+        let _task = page.update(Message::ScanTimer(generation));
+        assert!(!page.model.scan_paused);
+
+        page.scan_timer.unfocused = Some(long_ago);
+        let _task = page.update(Message::Input);
+        let generation = page.scan_timer.generation;
+        let _task = page.update(Message::ScanTimer(generation));
+        assert!(!page.model.scan_paused);
+    }
+
+    #[tokio::test]
+    async fn pause_resets_an_unanswered_start() {
+        let mut page = page_with_two_adapters();
+        let path = OwnedObjectPath::try_from("/org/bluez/hci1").unwrap();
+        page.model.selected_adapter = Some(path.clone());
+        page.model.adapters.get_mut(&path).unwrap().scanning = Active::Enabling;
+
+        end_scan_timer(&mut page);
+        assert!(page.model.scan_paused);
+        assert_eq!(page.model.adapters[&path].scanning, Active::Disabled);
     }
 
     #[tokio::test]
