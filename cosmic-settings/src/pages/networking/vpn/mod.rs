@@ -308,7 +308,7 @@ impl page::Page<crate::pages::Message> for Page {
                     } else {
                         fl!("auth-dialog")
                     })
-                    .icon(icon::from_name("network-vpn-symbolic").size(64))
+                    .icon(icon::from_name("preferences-vpn-symbolic").size(64))
                     .body(if let Some(description) = description.as_ref() {
                         description.clone()
                     } else {
@@ -338,7 +338,7 @@ impl page::Page<crate::pages::Message> for Page {
 
                 widget::dialog()
                     .title(fl!("wireguard-dialog"))
-                    .icon(icon::from_name("network-vpn-symbolic").size(64))
+                    .icon(icon::from_name("preferences-vpn-symbolic").size(64))
                     .body(fl!("wireguard-dialog", "description"))
                     .control(input)
                     .primary_action(primary_action)
